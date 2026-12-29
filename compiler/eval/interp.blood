@@ -1510,7 +1510,7 @@ priv fn eval_enum_variant_is_cell(m: compiler.BirModule, mut bc: ByteCode, enum_
     match bc_def_lookup(bc.enum_by_def, bc.enum_by_def_map, enum_def) {
         Option.Some(row) => {
             let e = m.enums[row.to_u64()]
-            variant_idx.to_u64() >= e.variants.len() || compiler.is_cell(e, m, variant_idx)
+            variant_idx.to_u64() < e.variants.len() && compiler.is_cell(e, m, variant_idx)
         }
         Option.None => true
     }
@@ -1534,7 +1534,8 @@ priv fn eval_can_move_enum_field_at(
     let .Some(row) = bc_def_lookup(bc.enum_by_def, bc.enum_by_def_map, enum_def) else {
         return false
     }
-    if m.enums[row.to_u64()].repr is compiler.BirRepr.Union { return false }
+    let e = m.enums[row.to_u64()]
+    if variant_idx.to_u64() >= e.variants.len() || e.repr is compiler.BirRepr.Union { return false }
     compiler.can_move_enum_field_part(m, fn_, counted, bb, ip)
 }
 

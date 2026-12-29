@@ -2351,6 +2351,6 @@ test "vm: disjoint non-final ExtractEnumField moves without cloning and preserve
         assert r3_traps_heap(m_bad)
         assert r3_runs_str_len(r3_extract_pair_mod(fi2, dead, bor, un, s24, "", 2u64))? == 24u64
     }
-    // Out-of-range variant index on a known enum fails closed as cell/non-movable.
-    assert eval_enum_variant_is_cell(m_ok, mut bc_ok, 2u32, 99u32)
+    // Out-of-range variant index on a known enum fails closed in `eval_can_move_enum_field_at`.
+    assert !eval_can_move_enum_field_at(m_ok, mut bc_ok, fn_ok, 0u64, 9u64, 2u32, 99u32, 5u32)
 }
