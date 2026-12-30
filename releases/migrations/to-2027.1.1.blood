@@ -33,6 +33,13 @@
 //   `std.Option.unwrap_or_else`.
 // - Bare enum `T =>` catch arms (including when enum `T` has a same-name
 //   variant `T`) are now rejected; write `T.T =>`, `e: T =>`, or `_: T =>`.
+// - Incoming foreign `bool` values greater than `1` now trap `assertion_failed`
+//   across all FFI crossings (`@export`/`@c_fn`, `extern service` returns and
+//   `mut bool` out-parameters, C callbacks, Objective-C blocks, and Wasm32
+//   by-value single-leaf `bool` records) instead of reading bit 0 or
+//   normalizing any nonzero value to `true`. Pass strictly `0` or `1` from C
+//   and WebAssembly callers, and bind C functions returning arbitrary nonzero
+//   values (such as Win32 `BOOL`) as an integer instead of `bool`.
 
 Migration {
     schema_version: 1
