@@ -189,12 +189,12 @@ priv fn is_metal_builtin_type(name: str) -> bool {
 priv fn shader_check_ident(d: Dialect, name: str, what: str, field: str) fails { std.meta.Refused } {
     match d {
         .Wgsl => {
-            if !is_ascii_ident(name) || name == "_" || name.starts_with("__") || is_wgsl_reserved(name) {
+            if !abi.c.is_ascii_ident(name) || name == "_" || name.starts_with("__") || is_wgsl_reserved(name) {
                 fail refuse(field, "${what} `${name}` is not a legal non-reserved WGSL identifier")
             }
         }
         .Hlsl => {
-            let bad = !is_ascii_ident(name) || abi.c.is_keyword(name, .CAndCpp)
+            let bad = !abi.c.is_ascii_ident(name) || abi.c.is_keyword(name, .CAndCpp)
                 || is_hlsl_keyword(name) || is_hlsl_builtin_type(name)
             if bad {
                 fail refuse(field, "${what} `${name}` is not a legal non-keyword HLSL identifier")

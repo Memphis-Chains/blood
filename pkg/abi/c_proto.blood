@@ -1415,9 +1415,8 @@ priv fn disambiguate_param_name(
     raw: str, idx: u64, avoid: std.Set<str>, pre: Prelude, mut used: std.Set<str>,
 ) -> Option<str> {
     if !param_name_blocked(raw, avoid, pre) { return .None }
-    .Some(abi.c.unique_ident(raw, "p${idx}", idx, mut used) { cand =>
-        param_name_blocked(cand, avoid, pre)
-    })
+    for m in EXTRA_PRELUDE_MACROS { let _ = used.insert_str_view(m) }
+    .Some(abi.c.unique_ident(raw, "p${idx}", idx, [avoid, pre.reserved, pre.seen], mut used))
 }
 
 priv fn disambiguate_param_names(

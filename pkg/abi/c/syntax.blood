@@ -40,15 +40,27 @@ pub enum ScanMode {
     /// Scan every byte, including string literals, character constants, and comments.
     All
     /// Skip double-quoted string literals and single-quoted character constants (with backslash
-    /// escapes), `/* ... */` block comments, and `// ...` line comments.
+    /// escapes), C23/C++20 preprocessing numbers (including `'` digit separators), `/* ... */`
+    /// block comments, and `// ...` line comments. Callers handle phase-2 line splicing; C++ raw
+    /// string literals are not parsed.
     CodeOnly
 }
 
-/// Byte-level C lexical state for skipping comments, string literals, and character constants.
+/// Byte-level C/C++ lexical state for skipping comments, string literals, character constants, and
+/// C23/C++20 preprocessing-number digit separators (ISO C23 6.4.8 / C++20 `[lex.ppnumber]`).
+/// Callers handle phase-2 line splicing; C++ raw string literals are not parsed.
 @derive(Copy, Eq)
 pub enum ScanState {
-    /// Ordinary code outside comments and literals.
+    /// Ordinary code outside comments, literals, identifiers, and preprocessing numbers.
     Code
+    /// Inside an ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`), so prefixes like `u8'` open `Quote`.
+    Ident
+    /// Inside a C23/C++20 preprocessing number (started by a digit or `.` plus a digit).
+    Number
+    /// Immediately after `e`, `E`, `p`, or `P` in a preprocessing number (`+`/`-` continues it).
+    NumberExponent
+    /// Immediately after `'` in a preprocessing number (digit separator if `[A-Za-z0-9_]` follows).
+    NumberQuote
     /// Immediately after `/` in code, before seeing whether `/` or `*` opens a comment.
     Slash
     /// Inside a `//` line comment until a newline (callers handle phase-2 line splicing).
@@ -57,41 +69,49 @@ pub enum ScanState {
     Block
     /// Immediately after `*` inside a block comment.
     BlockStar
-    /// Inside a `"` string literal or `'` character constant delimited by `delim`.
-    Quote { delim: u8 }
-    /// Immediately after `\` inside a `Quote` literal delimited by `delim`.
-    QuoteEsc { delim: u8 }
+    /// Inside a `"` string literal or `'` character constant delimited by `delimiter`.
+    Quote { delimiter: u8 }
+    /// Immediately after `\` inside a `Quote` literal delimited by `delimiter`.
+    QuoteEscape { delimiter: u8 }
 }
 
-/// Advance `state` by one byte `b` of C source. A `'\n'` ends a `//` comment, an unescaped `'\n'`
-/// ends a quoted literal, and either clears a trailing `/` or `*` while keeping an open block
-/// comment in `Block`.
+priv fn step_code(b: u8) -> ScanState {
+    if b == '/' { .Slash }
+    else if b == '"' || b == '\'' { .Quote { delimiter: b } }
+    else if std.text.is_ascii_digit(b) { .Number }
+    else if std.text.is_ascii_alpha(b) || b == '_' { .Ident }
+    else { .Code }
+}
+
+priv fn step_number(b: u8) -> ScanState {
+    if b == 'e' || b == 'E' || b == 'p' || b == 'P' { .NumberExponent }
+    else if b == '\'' { .NumberQuote }
+    else if std.text.is_ascii_alnum(b) || b == '_' || b == '.' { .Number }
+    else { step_code(b) }
+}
+
+priv fn step_quote(delimiter: u8, b: u8) -> ScanState {
+    if b == '\\' { .QuoteEscape { delimiter } }
+    else if b == delimiter || b == '\n' { .Code }
+    else { .Quote { delimiter } }
+}
+
+/// Advance `state` by one byte `b` of C/C++ source. A `'\n'` ends a `//` comment, identifier, or
+/// preprocessing number, an unescaped `'\n'` ends a quoted literal, and either clears a trailing
+/// `/` or `*` while keeping an open block comment in `Block`.
 pub fn ScanState.step(state: ScanState, b: u8) -> ScanState {
     match state {
-        .Code => {
-            if b == '/' { .Slash }
-            else if b == '"' || b == '\'' { .Quote { delim: b } }
-            else { .Code }
-        }
-        .Slash => {
-            if b == '/' { .Line }
-            else if b == '*' { .Block }
-            else if b == '"' || b == '\'' { .Quote { delim: b } }
-            else { .Code }
-        }
+        .Code => step_code(b)
+        .Ident => if std.text.is_ascii_alnum(b) || b == '_' { .Ident } else { step_code(b) }
+        .Number => step_number(b)
+        .NumberExponent => if b == '+' || b == '-' { .Number } else { step_number(b) }
+        .NumberQuote => if std.text.is_ascii_alnum(b) || b == '_' { .Number } else { step_quote('\'', b) }
+        .Slash => if b == '/' { .Line } else if b == '*' { .Block } else { step_code(b) }
         .Line => if b == '\n' { .Code } else { .Line }
         .Block => if b == '*' { .BlockStar } else { .Block }
-        .BlockStar => {
-            if b == '/' { .Code }
-            else if b == '*' { .BlockStar }
-            else { .Block }
-        }
-        .Quote { delim } => {
-            if b == '\\' { .QuoteEsc { delim } }
-            else if b == delim || b == '\n' { .Code }
-            else { .Quote { delim } }
-        }
-        .QuoteEsc { delim } => .Quote { delim }
+        .BlockStar => if b == '/' { .Code } else if b == '*' { .BlockStar } else { .Block }
+        .Quote { delimiter } => step_quote(delimiter, b)
+        .QuoteEscape { delimiter } => .Quote { delimiter }
     }
 }
 
@@ -271,11 +291,11 @@ pub fn is_builtin_helper(name: str) -> bool {
     }
 }
 
-/// Whether `cand` is a C/C++20 keyword, standard C or C23 header macro, GNU/Darwin predefined
+/// Whether `name` is a C/C++20 keyword, standard C or C23 header macro, GNU/Darwin predefined
 /// macro, standard typedef, or whole-header built-in helper ([[is_builtin_helper]]).
-pub fn is_reserved_ident(cand: str) -> bool {
-    is_keyword(cand, .CAndCpp) || is_std_macro(cand) || is_c23_std_macro(cand)
-        || is_gnu_predefined_macro(cand) || is_std_typedef(cand) || is_builtin_helper(cand)
+pub fn is_reserved_ident(name: str) -> bool {
+    is_keyword(name, .CAndCpp) || is_std_macro(name) || is_c23_std_macro(name)
+        || is_gnu_predefined_macro(name) || is_std_typedef(name) || is_builtin_helper(name)
 }
 
 /// Sanitize a Blood qualified name, parameter name, or struct field into a valid C11/C++20
@@ -303,19 +323,26 @@ pub fn ident(raw: str, fallback: str) -> str {
     out
 }
 
-/// Sanitize `raw` with [[ident]] and reserve a unique C identifier in `used` for which
-/// `is_blocked` returns `false` and [[is_reserved_ident]] is `false`, retrying with `_${index}`
-/// and then `_${index}_${k}` (`k = 1, 2, ...`).
+priv fn any_set_contains(sets: [view std.Set<str>], name: str) -> bool {
+    for s in sets {
+        if s.contains_str(name) { return true }
+    }
+    false
+}
+
+/// Sanitize `raw` with [[ident]] and reserve a unique C identifier in `used` absent from every
+/// finite set in `avoid` and from [[is_reserved_ident]], retrying with `_${index}` and then
+/// `_${index}_${k}` (`k = 1, 2, ...`). Like [[ident]], `fallback` must be a valid C identifier.
 pub fn unique_ident(
-    raw: str, fallback: str, index: u64, mut used: std.Set<str>, is_blocked: str -> bool,
+    raw: str, fallback: str, index: u64, avoid: [view std.Set<str>], mut used: std.Set<str>,
 ) -> str {
     let base = ident(raw, fallback)
-    if !is_reserved_ident(base) && !is_blocked(base) && used.insert_str_view(base) {
+    if !is_reserved_ident(base) && !any_set_contains(avoid, base) && used.insert_str_view(base) {
         return base
     }
     let cand = "${base}_${index}"
     let k: u64 = 1
-    while is_reserved_ident(cand) || is_blocked(cand) || !used.insert_str_view(cand) {
+    while is_reserved_ident(cand) || any_set_contains(avoid, cand) || !used.insert_str_view(cand) {
         cand = "${base}_${index}_${k}"
         k += 1
     }
@@ -331,12 +358,11 @@ priv fn scan_next_ident(body: str, pos: u64, mode: ScanMode) -> Option<(u64, u64
         let b = body.byte(i)
         if skip_noncode {
             st = st.step(b)
-            if !(st is .Code) {
+            if !(st is .Ident) {
                 i += 1
                 continue
             }
-        }
-        if !(std.text.is_ascii_alnum(b) || b == '_') {
+        } else if !(std.text.is_ascii_alnum(b) || b == '_') {
             i += 1
             continue
         }

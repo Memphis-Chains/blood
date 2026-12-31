@@ -2498,7 +2498,7 @@ test "abi.C refuses _Pragma, _Float*, and asm keywords" {
 }
 
 test "abi.Swift identifier checks reuse ASCII identifier rules" {
-    assert is_ascii_ident("_") && is_ascii_ident("_a1") && !is_ascii_ident("") && !is_ascii_ident("1a") && !is_ascii_ident("a-b")
+    assert abi.c.is_ascii_ident("_") && abi.c.is_ascii_ident("_a1") && !abi.c.is_ascii_ident("") && !abi.c.is_ascii_ident("1a") && !abi.c.is_ascii_ident("a-b")
     for bad_ty in ["", "1Bad", "Bad-Name"] {
         assert emitted(derive_swift(extended(9, [plain(bad_ty, [fld("ok_1", U32)])], []))) == "!: type name `${bad_ty}` is not an UpperCamel Swift identifier"
     }

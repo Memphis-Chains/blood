@@ -97,7 +97,8 @@ priv fn pp_scan_line(body: str, spliced: bool, init: abi.c.ScanState) -> abi.c.S
     if spliced { return st }
     match st {
         .Block | .BlockStar => .Block
-        .Code | .Slash | .Line | .Quote | .QuoteEsc => .Code
+        .Code | .Ident | .Number | .NumberExponent | .NumberQuote
+        | .Slash | .Line | .Quote | .QuoteEscape => .Code
     }
 }
 

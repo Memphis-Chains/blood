@@ -2,18 +2,14 @@
 /// `extern service` op binding attributes (`@symbol`, `@extern`, `@c_symbol`) `compiler/check/foreign.blood` reads.
 namespace abi
 
-priv fn is_c_keyword(name: str) -> bool { abi.c.is_keyword(name, .C) }
-
 /// Names the C standard headers every generated bridge includes (or a caller may include before it)
 /// already declare; owned by `abi.c`.
 priv fn is_c_standard_name(name: str) -> bool {
     abi.c.is_std_macro(name) || abi.c.is_std_typedef(name)
 }
 
-priv fn is_ascii_ident(name: str) -> bool { abi.c.is_ascii_ident(name) }
-
 priv fn c_ident_ok(name: str) -> bool {
-    is_ascii_ident(name) && !is_c_keyword(name) && !is_c_standard_name(name)
+    abi.c.is_ascii_ident(name) && !abi.c.is_keyword(name, .C) && !is_c_standard_name(name)
 }
 
 /// Prefix for synthetic parameters and locals in generated `abi.C` prelude helpers. A single

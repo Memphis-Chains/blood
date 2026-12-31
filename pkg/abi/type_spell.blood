@@ -68,11 +68,14 @@ priv fn prelude_new() -> Prelude {
     }
 }
 
+/// Snippet-only prelude macros absent from `abi.c.is_builtin_helper`.
+priv const EXTRA_PRELUDE_MACROS: [str; 2] = ["blood_abi_memcpy", "blood_abi_trap"]
+
 /// `#define` macros emitted by C preludes; reserved unconditionally because a later service op or
 /// sibling declaration in `abi.c_header` can place them above an earlier prototype.
 priv fn is_prelude_macro(name: str) -> bool {
-    name == "blood_f16_abi_checked" || name == "blood_abi_memcpy"
-        || name == "blood_abi_trap" || name == "BLOOD_ALIGN" || is_alignas_prelude_macro(name)
+    name == "blood_f16_abi_checked" || name == EXTRA_PRELUDE_MACROS[0]
+        || name == EXTRA_PRELUDE_MACROS[1] || name == "BLOOD_ALIGN" || is_alignas_prelude_macro(name)
 }
 
 priv fn is_pow2(a: u64) -> bool { a != 0 && (a & (a - 1)) == 0 }

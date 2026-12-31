@@ -108,24 +108,25 @@ test "ident sanitizes punctuation, leading digits, reserved underscores, and C/C
     for ctx in ["final", "override", "import", "module", "gain_db"] { assert ident(ctx, "p9") == ctx }
 }
 
-test "unique_ident avoids reserved names, caller predicate, and used set with indexed suffixes" {
+test "unique_ident avoids reserved names, avoid sets, and used set with indexed suffixes" {
     let used = std.Set.new<str>()
-    assert unique_ident("NULL", "f0", 0, mut used) { _ => false } == "NULL_0"
-    assert unique_ident("NULL", "f1", 0, mut used) { _ => false } == "NULL_0_1"
-    assert unique_ident("SIZE_MAX", "f2", 2, mut used) { _ => false } == "SIZE_MAX_2"
-    assert unique_ident("blood_f16_abi_checked", "f3", 3, mut used) { _ => false } == "blood_f16_abi_checked_3"
-    assert unique_ident("blood_simd_f32x4", "f4", 4, mut used) { _ => false } == "blood_simd_f32x4_4"
-    assert unique_ident("blood_simd_f32x4_defined", "f5", 5, mut used) { _ => false } == "blood_simd_f32x4_defined_5"
-    assert unique_ident("", "NULL", 6, mut used) { _ => false } == "NULL_6"
-    assert unique_ident("_", "int", 7, mut used) { _ => false } == "int_7"
-    assert unique_ident("ok", "f8", 8, mut used) { _ => false } == "ok"
+    assert unique_ident("NULL", "f0", 0, [], mut used) == "NULL_0"
+    assert unique_ident("NULL", "f1", 0, [], mut used) == "NULL_0_1"
+    assert unique_ident("SIZE_MAX", "f2", 2, [], mut used) == "SIZE_MAX_2"
+    assert unique_ident("blood_f16_abi_checked", "f3", 3, [], mut used) == "blood_f16_abi_checked_3"
+    assert unique_ident("blood_simd_f32x4", "f4", 4, [], mut used) == "blood_simd_f32x4_4"
+    assert unique_ident("blood_simd_f32x4_defined", "f5", 5, [], mut used) == "blood_simd_f32x4_defined_5"
+    assert unique_ident("", "NULL", 6, [], mut used) == "NULL_6"
+    assert unique_ident("_", "int", 7, [], mut used) == "int_7"
+    assert unique_ident("ok", "f8", 8, [], mut used) == "ok"
 
     let avoid = std.Set.new<str>()
     let _ = avoid.insert("MyTy")
-    let _ = avoid.insert("MyTy_0")
-    assert unique_ident("MyTy", "p0", 0, mut used) { c => avoid.contains_str(c) } == "MyTy_0_1"
-    assert unique_ident("MyTy", "p0", 0, mut used) { c => avoid.contains_str(c) } == "MyTy_0_2"
-    assert unique_ident("fresh", "p1", 1, mut used) { c => avoid.contains_str(c) } == "fresh"
+    let extra = std.Set.new<str>()
+    let _ = extra.insert("MyTy_0")
+    assert unique_ident("MyTy", "p0", 0, [avoid, extra], mut used) == "MyTy_0_1"
+    assert unique_ident("MyTy", "p0", 0, [avoid, extra], mut used) == "MyTy_0_2"
+    assert unique_ident("fresh", "p1", 1, [avoid, extra], mut used) == "fresh"
 }
 
 test "has_ident and collect_idents agree across strings, escapes, and comments" {
@@ -154,6 +155,27 @@ test "has_ident and collect_idents agree across strings, escapes, and comments" 
     assert has_ident("x/LIVE", "LIVE", .CodeOnly)
     assert has_ident("// c\nint Y;", "Y", .CodeOnly)
     assert !has_ident("123FOO", "FOO", .CodeOnly)
+
+    // C23/C++20 preprocessing-number digit separators vs. prefixed/adjacent character constants.
+    let d1 = "int n = 1'000; int LIVE;"
+    let c1 = collect_idents(d1, .CodeOnly)
+    assert has_ident(d1, "LIVE", .CodeOnly) && c1.contains_str("LIVE")
+    assert !has_ident(d1, "000", .CodeOnly) && !c1.contains_str("000")
+    let d2 = "int n = 0xDEAD'BEEF; int m = 0b1010'0101; double d = .5'0 + 1e+1'0 + 0x1p-2'3; int LIVE;"
+    let c2 = collect_idents(d2, .CodeOnly)
+    assert has_ident(d2, "LIVE", .CodeOnly) && c2.contains_str("LIVE")
+    assert !has_ident(d2, "BEEF", .CodeOnly) && !c2.contains_str("BEEF")
+    for src in [
+        "int n = 0x1'e+LIVE;",
+        "int n = 1+LIVE; int m = 1/AFTER;",
+        "char q = u8'\"'; int a = L'\"'; int LIVE;",
+        "1'\"'; int LIVE;",
+    ] {
+        let cs = collect_idents(src, .CodeOnly)
+        assert has_ident(src, "LIVE", .CodeOnly) && cs.contains_str("LIVE")
+    }
+    let d3 = "int n = 1+LIVE; int m = 1/AFTER;"
+    assert has_ident(d3, "AFTER", .CodeOnly) && collect_idents(d3, .CodeOnly).contains_str("AFTER")
 }
 
 test "include_guard and pick_guard sanitize paths, apply prefix, and avoid collisions" {
