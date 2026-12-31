@@ -112,9 +112,6 @@ jobs:
       - name: Public shell tool self-tests
         run: sh tools/smoke-real-pkg-test.sh
 
-  # Reads the PR's file list via a blobless git diff of the merge commit (zero REST API calls), so
-  # the heavy jobs start in seconds and in parallel with `check` without burning the GITHUB_TOKEN
-  # rate limit. A manual dispatch runs every job.
   schedule-gate:
     name: schedule-gate
     if: (github.repository == 'anomalyco/blood' && github.event_name == 'schedule') || github.event_name == 'workflow_dispatch'
@@ -126,6 +123,9 @@ jobs:
       sentinel_job: check
       find_prev_good: true
 
+  # Reads the changed file list via a blobless git diff (zero REST API calls) against the PR/merge
+  # base or the prior green scheduled SHA from schedule-gate. A manual dispatch (or a scheduled
+  # bootstrap with no retained green baseline) runs every job.
   scope:
     needs: schedule-gate
     if: (github.repository == 'anomalyco/blood' && github.event_name == 'schedule') || github.event_name == 'workflow_dispatch'
@@ -136,6 +136,7 @@ jobs:
     outputs:
       run: ${{ steps.scope.outputs.run }}
       base_sha: ${{ steps.scope.outputs.base_sha }}
+      bootstrap: ${{ steps.scope.outputs.bootstrap }}
       compiler: ${{ steps.scope.outputs.compiler }}
       workspace_pkg: ${{ steps.scope.outputs.workspace_pkg }}
       pr_tests: ${{ steps.scope.outputs.pr_tests }}
@@ -165,6 +166,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           GATE_RUN: ${{ needs.schedule-gate.outputs.run }}
           SCHEDULE_BASE: ${{ needs.schedule-gate.outputs.prev_good_sha }}
+          SCHEDULE_BOOTSTRAP: ${{ needs.schedule-gate.outputs.bootstrap }}
           PR: ${{ github.event.pull_request.number }}
           EXPECTED: ${{ github.event.pull_request.changed_files }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -177,6 +179,7 @@ jobs:
             {
               echo "run=false"
               echo "base_sha="
+              echo "bootstrap=false"
               echo "compiler=false"
               echo "workspace_pkg=false"
               echo "pr_tests=false"
@@ -192,10 +195,12 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           }
           VERIFIED_SCHEDULE_BASE=""
+          OUT_BOOTSTRAP="false"
           emit_all_true() {
             {
               echo "run=true"
               echo "base_sha=$VERIFIED_SCHEDULE_BASE"
+              echo "bootstrap=$OUT_BOOTSTRAP"
               echo "compiler=true"
               echo "workspace_pkg=true"
               echo "pr_tests=true"
@@ -220,11 +225,17 @@ jobs:
               emit_all_false
               exit 0
             fi
-            # Refuse to run without a verified baseline so a partial scheduled run can never
-            # skip changed compiler/std tests and become the next green baseline. Exiting 1 here
-            # keeps the `check` sentinel skipped so the next tick retries cleanly.
+            # When schedule-gate succeeded and found zero retained green baselines, run a verified
+            # full-coverage bootstrap (every job + full compiler/ and std/ suites in compiler-tests
+            # + --all-pkgs in apps-check). Otherwise require a valid, fetchable 40-hex baseline.
+            if [ "$SCHEDULE_BOOTSTRAP" = true ] && [ -z "$SCHEDULE_BASE" ]; then
+              OUT_BOOTSTRAP="true"
+              echo "::notice::scope: running full-coverage scheduled bootstrap (no prior green baseline)."
+              emit_all_true
+              exit 0
+            fi
             if ! [[ "$SCHEDULE_BASE" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::error::scope: no prior green scheduled ci.yml baseline SHA available; refusing to advance baseline without running selected tests."
+              echo "::error::scope: invalid or missing scheduled baseline SHA '$SCHEDULE_BASE'; refusing to advance baseline without running selected tests."
               exit 1
             fi
           elif [ "$EVENT" != pull_request ] && [ "$EVENT" != merge_group ]; then
@@ -242,9 +253,15 @@ jobs:
             if [ "$rc" -eq 1 ]; then return 1; fi
             fail_closed "Scope pattern match failed with exit $rc"
           }
-          [[ "$EVENT_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_closed "Invalid merge SHA '$EVENT_MERGE_SHA'"
+          if ! [[ "$EVENT_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            if [ "$EVENT" = schedule ]; then echo "::error::scope: invalid schedule HEAD SHA '$EVENT_MERGE_SHA'"; exit 1; fi
+            fail_closed "Invalid merge SHA '$EVENT_MERGE_SHA'"
+          fi
           MERGE_SHA=$(git rev-parse --verify HEAD 2>/dev/null || true)
-          [ "$MERGE_SHA" = "$EVENT_MERGE_SHA" ] || fail_closed "Checked out HEAD ($MERGE_SHA) != event merge SHA ($EVENT_MERGE_SHA)"
+          if [ "$MERGE_SHA" != "$EVENT_MERGE_SHA" ]; then
+            if [ "$EVENT" = schedule ]; then echo "::error::scope: checked out HEAD ($MERGE_SHA) != event SHA ($EVENT_MERGE_SHA)"; exit 1; fi
+            fail_closed "Checked out HEAD ($MERGE_SHA) != event merge SHA ($EVENT_MERGE_SHA)"
+          fi
           if [ "$EVENT" = schedule ]; then
             BASE_P="$SCHEDULE_BASE"
             if ! git cat-file -e "$BASE_P^{commit}" 2>/dev/null; then
@@ -475,6 +492,7 @@ jobs:
           {
             echo "run=true"
             echo "base_sha=$VERIFIED_SCHEDULE_BASE"
+            echo "bootstrap=false"
             echo "compiler=$OUT_COMPILER"
             echo "workspace_pkg=$OUT_WORKSPACE_PKG"
             echo "pr_tests=$OUT_PR_TESTS"
@@ -1039,7 +1057,7 @@ jobs:
     needs: [scope, stage1-build]
     if: needs.scope.outputs.compiler == 'true' || needs.scope.outputs.pr_tests == 'true'
     runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.scope.outputs.bootstrap == 'true' && 45 || 30 }}
     env:
       # Native drive e2e tests compile scratch workspaces in parallel on the 16-vCPU runner; std/**
       # PRs pull in ~10 host-input e2e suites concurrently and can clip 120 s under CPU contention.
@@ -1132,16 +1150,26 @@ jobs:
       # explicitly, and fail closed if empty or missing.
       - name: PR-touched compiler and std tests
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule'
-        timeout-minutes: 15
+        timeout-minutes: ${{ needs.scope.outputs.bootstrap == 'true' && 35 || 15 }}
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MERGE_BASE: ${{ github.event.merge_group.base_sha }}
           SCHEDULE_BASE: ${{ needs.scope.outputs.base_sha }}
+          SCHEDULE_BOOTSTRAP: ${{ needs.scope.outputs.bootstrap }}
           OWN_FULL: ${{ needs.scope.outputs.own_full }}
           SCOPE_COMPILER: ${{ needs.scope.outputs.compiler }}
         run: |
           set -euo pipefail
+          if [ "$EVENT_NAME" = "schedule" ] && [ "$SCHEDULE_BOOTSTRAP" = "true" ]; then
+            # Full-coverage bootstrap when no prior green scheduled baseline exists: restore apps/
+            # (needed by parse_repo_tests.blood) and run all compiler/ and std/ suites (apps-check
+            # runs --all-pkgs for pkg/ and apps/).
+            GIT_TERMINAL_PROMPT=0 git sparse-checkout disable
+            test -f apps/bgrep/package.blood
+            blood test --all-reaching compiler/ std/
+            exit 0
+          fi
           if [ "$EVENT_NAME" = "merge_group" ] || [ "$EVENT_NAME" = "schedule" ]; then
             if [ "$EVENT_NAME" = "schedule" ]; then
               base=$SCHEDULE_BASE

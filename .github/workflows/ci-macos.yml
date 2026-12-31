@@ -4,7 +4,7 @@ name: CI macOS
 # Delegates scheduled SHA gating to schedule-gate.yml: skips with exit 0 when HEAD's latest
 # actual scheduled run succeeded, skips with exit 1 when it failed (never masking a red SHA or
 # counting skip-only ticks), and ignores cancelled/skipped/startup_failure/timed_out/action_required.
-# Re-runs (run_attempt > 1) and manual dispatches always run.
+# Re-runs (run_attempt > 1), manual dispatches, and SHAs past the 20-skip refresh window always run.
 on:
   schedule:
     - cron: '27 * * * *'
