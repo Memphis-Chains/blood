@@ -25,9 +25,11 @@ pub enum Database.Admission {
     /// walk before accepting SQL, and do not assume secondary indexes match
     /// their tables.
     Full,
-    /// Skip the full-database B-tree and freelist admission walk and treat
+    /// Skip the full-database B-tree and freelist admission walk, treat
     /// secondary indexes as consistent with their tables (enabling index-only
-    /// `COUNT(*)` and DML/FK secondary-index seeks).
+    /// `COUNT(*)` and DML/FK secondary-index seeks), and skip re-checksumming
+    /// the already-loaded prior WAL prefix on same-generation incremental WAL
+    /// refreshes.
     ///
     /// Still validates paths and scratch (rejecting empty scratch and embedded
     /// NUL bytes), header, page size, read-only permissions, format versions
@@ -35,10 +37,11 @@ pub enum Database.Admission {
     /// `write_version != read_version`), file lease,
     /// non-snapshot/wrong-lease/live-edit guards, and catalog/schema.
     /// Strictly for caller-vouched local databases; never use on untrusted or
-    /// attacker-controlled files. `PRAGMA integrity_check` checks live B-trees
-    /// and secondary index contents, not full freelist or page ownership
-    /// (`prove_free`); use `.Full` when full freelist and page-ownership
-    /// verification is required.
+    /// attacker-controlled files. `PRAGMA integrity_check` checks live B-trees,
+    /// column `NOT NULL`/`STRICT` rules, secondary index contents, the
+    /// freelist, and full page ownership (skipping the total-page count check
+    /// on `auto_vacuum` headers); use `.Full` to verify upfront on open and
+    /// refresh.
     Trusted,
 }
 
@@ -715,7 +718,9 @@ priv fn pragma_query_params(mut db: Database, sql: str, params: [OwnedVal]) -> R
     returning_params_with_cap(mut db, sql, params, MAX_RETAINED)?
 }
 
-priv fn write_rowset_tsv(rs: RowSet, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+priv fn write_rowset_tsv(
+    rs: RowSet, header: bool, fd: std.os.Fd,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     let out = Output.memory()
     if header && rs.rows.len() > 0 && rs.columns.len() > 0 {
         for k in 0..rs.columns.len() {
@@ -764,17 +769,17 @@ pub fn Database.query(mut db: Database, sql: str) -> RowSet needs { std.sys.Fs }
 
 /// Publishes raw TSV only after the bound query (`SELECT`/`VALUES`/`WITH`/`PRAGMA`) and final
 /// snapshot check succeed. The descriptor belongs to the caller and remains open, even on failure.
-pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal], header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+pub fn Database.write_tsv_params(
+    mut db: Database, sql: str, params: [OwnedVal], header: bool, fd: std.os.Fd,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     if sql_starts_with_pragma(sql) {
         clear_pager_err(mut db.session.pager)
-        if fd < 0 { fail Error.Usage }
         let rs = pragma_query_params(mut db, sql, params)?
         return write_rowset_tsv(rs, header, fd)?
     }
     errdefer signal_poison(mut db)
     clear_pager_err(mut db.session.pager)
     db_check_active_entry(mut db)?
-    if fd < 0 { fail Error.Usage }
     let active = session_has_active(db.session)
     let saved_clock = save_sql_clock(db.session.pager)
     defer {
@@ -798,6 +803,8 @@ pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal],
     result
 }
 
-pub fn Database.write_tsv(mut db: Database, sql: str, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+pub fn Database.write_tsv(
+    mut db: Database, sql: str, header: bool, fd: std.os.Fd,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     db.write_tsv_params(sql, [], header, fd)?
 }
