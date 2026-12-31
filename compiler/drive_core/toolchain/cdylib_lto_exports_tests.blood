@@ -377,3 +377,124 @@ test "cdylib real link exports allowlisted symbols and host hooks and hides an i
         assert !syms.stdout.contains("${pfx}plain_internal")
     }
 }
+
+/// Real cdylib compile + link + dlopen/dlsym for root-package `Link.exports`: a plain C symbol in
+/// the root package's `c_sources` (no visibility attribute) reaches the dynamic symbol table and is
+/// callable via `dlsym`, while an unlisted root C helper and a dependency's `Link.exports` symbol
+/// stay hidden.
+test "cdylib Link.exports publishes root c_sources symbol to dlsym and hides unlisted and dep C symbols" {
+    let host = host_target()
+    if host.is_windows() || host.is_wasm() { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = clte_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let ws = "$dir/ws"
+        std.sys.Fs.make_dir_all("$ws/app")?
+        std.sys.Fs.make_dir_all("$ws/dep")?
+        std.sys.Fs.make_dir_all("$dir/objs")?
+        std.sys.write_text("$ws/workspace.blood", "Workspace { members: [\"app\", \"dep\"] }\n")?
+        std.sys.write_text("$ws/dep/package.blood", """
+Package {
+    name: "dep"
+    ffi: Ffi {
+        links: [Link { c_sources: ["dep.c"], exports: ["dep_c_fn"] }]
+    }
+}
+""")?
+        std.sys.write_text("$ws/dep/lib.blood", "namespace dep\npub fn ok() -> u32 { 1 }\n")?
+        std.sys.write_text("$ws/dep/dep.c", "int dep_c_fn(int x) { return x + 7; }\n")?
+        std.sys.write_text("$ws/app/package.blood", """
+Package {
+    name: "app"
+    deps: [Dep { name: "dep", allow_ffi: true }]
+    ffi: Ffi {
+        links: [
+            Link { c_sources: ["shim.c"] }
+            Link { exports: ["exported_c_fn"] }
+        ]
+    }
+}
+""")?
+        std.sys.write_text("$ws/app/lib.blood", "namespace app\npub fn ok() -> u32 { 2 }\n")?
+        std.sys.write_text(
+            "$ws/app/shim.c",
+            "int exported_c_fn(int x) { return x + 40; }\nint hidden_c_fn(int x) { return x + 99; }\n",
+        )?
+
+        let cc = cc_program()
+        let stub_c = "$dir/blood_stub.c"
+        std.sys.write_text(
+            stub_c,
+            "int blood_exported(int x) { return x + 1; }\nint blood_thread_enter(void) { return 0; }\nvoid blood_thread_leave(void) {}\nint blood_last_trap_code(void) { return 0; }\nconst char *blood_last_trap_msg(void) { return \"\"; }\nint blood_cdylib_last_trap(void) { return 0; }\n",
+        )?
+        let stub_argv: Vec<str> = [cc.clone(), "-c", "-O0", "-fPIC"]
+        let tf = link_target_flag(host)
+        if tf != "" { stub_argv.push(tf.clone()) }
+        stub_argv.push(stub_c)
+        stub_argv.push("-o")
+        stub_argv.push("$dir/blood_stub.o")
+        let .Some(stub_out) = clte_run(stub_argv) else { assert false; return }
+        assert exit_code(stub_out.status) == 0
+
+        let disk = system_disk()
+        let resolved = pkg_native_link(mut disk, ws, "app/lib.blood", host.triple())?
+        assert resolved.exports == ["exported_c_fn"]
+        let spec = blood.emit.native_link_from_spec(move resolved)
+        let merged: Vec<str> = ["blood_exported"]
+        for sym in spec.exports { merged.push(sym.clone()) }
+
+        let apple = link_is_apple(host)
+        let out_lib = if apple { "$dir/libapp.dylib" } else { "$dir/libapp.so" }
+        let cc_id = blood.emit.probe_cc(cc, EmitPurpose.Test)?
+        let plan = LinkPlan {
+            objects: ["$dir/blood_stub.o"],
+            out_path: out_lib.clone(),
+            purpose: EmitPurpose.Test,
+            target: host,
+            kind: LinkKind.CDylib,
+            export_symbols: .Some(merged),
+            native_exports: spec.exports.clone(),
+        }
+        let (receipt, _) = blood.emit.link_package(plan, spec, "$dir/objs", cc, cc_id, mut disk)?
+        assert receipt.bin_path == out_lib
+
+        let nm = if apple {
+            clte_run(["nm", "-gU", out_lib.clone()])
+        } else {
+            clte_run(["nm", "-D", "--defined-only", out_lib.clone()])
+        }
+        let .Some(syms) = nm else { assert false; return }
+        assert exit_code(syms.status) == 0
+        let pfx = if apple { "_" } else { "" }
+        assert syms.stdout.contains("${pfx}exported_c_fn")
+        assert syms.stdout.contains("${pfx}blood_exported")
+        assert !syms.stdout.contains("${pfx}hidden_c_fn")
+        assert !syms.stdout.contains("${pfx}dep_c_fn")
+
+        let host_c = "$dir/host.c"
+        std.sys.write_text(host_c, """
+#include <dlfcn.h>
+#include <stddef.h>
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) return 3;
+    int (*fn)(int) = (int (*)(int))dlsym(h, "exported_c_fn");
+    if (!fn || fn(2) != 42) return 4;
+    if (dlsym(h, "hidden_c_fn") != NULL) return 5;
+    if (dlsym(h, "dep_c_fn") != NULL) return 6;
+    return dlclose(h) == 0 ? 0 : 7;
+}
+""")?
+        let host_argv: Vec<str> = [cc.clone(), "-O0"]
+        if tf != "" { host_argv.push(tf) }
+        host_argv.push(host_c)
+        host_argv.push("-o")
+        host_argv.push("$dir/host")
+        if !apple { host_argv.push("-ldl") }
+        let .Some(host_built) = clte_run(host_argv) else { assert false; return }
+        assert exit_code(host_built.status) == 0
+        let .Some(ran) = clte_run(["$dir/host", out_lib]) else { assert false; return }
+        assert exit_code(ran.status) == 0
+    }
+}

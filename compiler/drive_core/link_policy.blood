@@ -36,6 +36,10 @@ pub struct LinkPlan {
     pub debug_symbols: bool = false
     pub kind: LinkKind = .Executable
     pub export_symbols: Option<Vec<str>> = .None
+    /// Root-package `Link.exports` C symbols for `CDylib` links. ELF and Mach-O receive them via
+    /// `export_symbols`; COFF emits `-Xlinker /EXPORT:<sym>` and Wasm emits `--export=<sym>`
+    /// because plain C definitions carry neither `dllexport` nor `wasm-export-name`.
+    pub native_exports: Vec<str> = []
     pub state_abi: Option<compiler.StateAbiHash> = .None
     pub thinlto_cache_dir: Option<str> = .None
     pub wasm_lto_features: str = ""
@@ -1725,6 +1729,19 @@ pub fn cdylib_export_allowlist_for(exports: Vec<str>, pfx: str) -> Vec<str> {
     blood.sorted<str>(seen.items_view())
 }
 
+/// Sorted, unique, validated `Link.exports` C symbols for COFF and Wasm `CDylib` linker flags.
+/// Re-checks [[link_export_name_ok]] and (when `rt_prefix` is non-empty and not `blood`) excludes
+/// [[cdylib_host_hooks_for]] so callers constructing a [[LinkPlan]] directly cannot pass
+/// linker-flag tokens, reserved runtime symbols, or prefixed host-hook aliases.
+priv fn cdylib_native_exports(exports: Vec<str>, rt_prefix: str) -> Vec<str> {
+    let hooks: Vec<str> = if rt_prefix_effective(rt_prefix) == "" { [] } else { cdylib_host_hooks_for(rt_prefix) }
+    let seen = Set.new<str>()
+    for sym in exports {
+        if link_export_name_ok(sym) && !hooks.contains(sym) { let _ = seen.insert_str_view(sym) }
+    }
+    blood.sorted<str>(seen.items_view())
+}
+
 /// Anonymous ELF version script hiding [[cdylib_hidden_syms]] (`global:` precedes `local:` for
 /// GNU ld). This is the fallback for a plan with no collected export list.
 pub fn cdylib_elf_version_script() -> str {
@@ -2253,6 +2270,10 @@ pub fn link_argv_with_ver(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str
                 out.push("-shared")
                 out.push("-Xlinker")
                 out.push("/IMPLIB:${windows_implib_path(plan.out_path, tmp)}")
+                for sym in cdylib_native_exports(plan.native_exports, plan.rt_prefix) {
+                    out.push("-Xlinker")
+                    out.push("/EXPORT:${sym}")
+                }
             }
             compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => {
                 out.push("-shared")
@@ -2372,6 +2393,11 @@ pub fn link_wasm_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str) ->
     out.push("-o")
     out.push(safe_arg_path(tmp))
     for a in link_wasm_args(plan.target, plan.kind, plan.purpose, plan.keep_syms, plan.knobs.opt, plan.wasm_stack_size) { out.push(a.clone()) }
+    if plan.kind is LinkKind.CDylib {
+        for sym in cdylib_native_exports(plan.native_exports, "") {
+            out.push("--export=${sym}")
+        }
+    }
     if plan.purpose is EmitPurpose.Release {
         let feats = if plan.wasm_lto_features != "" { plan.wasm_lto_features.clone() } else { WASM_DEFAULT_LTO_FEATURES.clone() }
         out.push("--mllvm=-mattr=${feats}")

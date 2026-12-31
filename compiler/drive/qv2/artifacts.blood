@@ -998,7 +998,12 @@ priv fn qv2_binary_archived(
         if staged_hdr is .Some(tmp) { std.sys.Fs.remove(tmp) ?? () }
     }
     let plan_knobs = blood.drive_core.LinkKnobs { thinlto_cache_shared: used_host_thinlto }
-    let plan = blood.drive_core.LinkPlan { objects: link_objs, out_path: dest.clone(), purpose, target, keep_syms, debug_symbols: symbols, kind, export_symbols: export_symbols.clone(), state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto, wasm_stack_size, knobs: plan_knobs, output_mode, header: plan_header, symbol_order }
+    let native_exports: Vec<str> = if kind is blood.drive_core.LinkKind.CDylib {
+        root.native.exports.clone()
+    } else {
+        []
+    }
+    let plan = blood.drive_core.LinkPlan { objects: link_objs, out_path: dest.clone(), purpose, target, keep_syms, debug_symbols: symbols, kind, export_symbols: export_symbols.clone(), native_exports, state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto, wasm_stack_size, knobs: plan_knobs, output_mode, header: plan_header, symbol_order }
     let native_host_cache: Option<str> = if blood.emit.emit_receipt_oracle(cold_oracle) {
         .None
     } else {
@@ -1022,6 +1027,16 @@ priv fn qv2_binary_archived(
         && host_cache_access is .ReadWrite && host_cache is Option.Some(hc_dir) {
         host_cache_auto_prune_if_under(hc_dir)
     }
+}
+
+/// Merge a `CDylib`'s Blood `@export` C symbol names with the root package's `Link.exports`,
+/// sorted and deduplicated.
+priv fn merge_cdylib_export_symbols(blood_exports: Vec<str>, native_exports: Vec<str>) -> Vec<str> {
+    if native_exports.len() == 0 { return blood_exports.clone() }
+    let seen = Set.new<str>()
+    for sym in blood_exports { let _ = seen.insert_str_view(sym) }
+    for sym in native_exports { let _ = seen.insert_str_view(sym) }
+    blood.sorted<str>(seen.items_view())
 }
 
 /// IR has its own report in both terminal and JSON formats.
@@ -1760,8 +1775,22 @@ fn qv2_artifacts(
         }
         let built = V2Root { product: root.product, name: root.name.clone(), native: native_spec, path: root.path.clone() }
         let export_symbols: Option<Vec<str>> = if blood.drive_core.link_is_library(env.shape.kind) {
-            Option.Some { value: qv2_export_symbols(mut cs, env.shape.exports)? }
-        } else { Option.None }
+            let blood_exports = qv2_export_symbols(mut cs, env.shape.exports)?
+            let merged = if env.shape.kind is blood.drive_core.LinkKind.CDylib {
+                if !is_wasm && blood.drive_core.rt_prefix_effective(rt_prefix) != "" {
+                    let hooks = blood.drive_core.cdylib_host_hooks_for(rt_prefix)
+                    for sym in built.native.exports {
+                        if hooks.contains(sym) {
+                            fail HostRefusal { text: "${root.name}: Link.exports symbol `$sym` collides with --rt-prefix `$rt_prefix` embedding-runtime hook" }
+                        }
+                    }
+                }
+                merge_cdylib_export_symbols(blood_exports, built.native.exports)
+            } else {
+                blood_exports
+            }
+            .Some(merged)
+        } else { .None }
         blood.drive_core.advance_span(mut prof, mut phase, .NominalLabels)
         let raw_labels = prof_nominal_raw(prof_nominal_defs_from_session(mut cs, library), library)
         let nominal_labels = try { prof_nominal_canonical(library, raw_labels)? } catch {
