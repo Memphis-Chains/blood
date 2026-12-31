@@ -79,8 +79,13 @@ pub fn Client.new(move config: Config) -> Client fails { Error } {
     if addressing is .VirtualHosted && is_ip {
         fail make_error(.InvalidConfig, "virtual-hosted addressing cannot use an IP literal endpoint")
     }
-    validate_region(region_name)?
-    validate_credentials(credentials)?
+    let scope = s3.sigv4.Scope { region_name: region_name.clone() }
+    scope.validate() catch {
+        err => fail map_sigv4_error(err, .InvalidConfig),
+    }
+    credentials.validate() catch {
+        err => fail map_sigv4_error(err, .InvalidConfig),
+    }
     let timeout_ms: Option<u64> = match timeout {
         .None => .None,
         .Some(d) => {
@@ -122,6 +127,9 @@ pub fn Client.get(
 
 /// Opens a streaming `GET` response. The caller owns and must close the returned linear
 /// [[http.OpenedResponse]]; non-2xx and invalid range responses are closed before failing.
+/// When `options.range` is `Inclusive { lo: 0, .. }` or `From(0)`, an HTTP `200` response is
+/// accepted and streams the full object if the server ignores `Range` (unlike [[Client.get]], which
+/// caps the buffered body at the requested span and fails with `Error.Kind.LimitExceeded`).
 pub fn Client.get_stream(
     c: Client,
     bucket: str,
@@ -322,6 +330,7 @@ pub fn Client.list(
         fail make_error(.InvalidConfig, "max_keys must be in 1..=${MAX_LIST_KEYS}")
     }
     let query: Vec<(str, str)> = [
+        ("encoding-type", "url"),
         ("list-type", "2"),
         ("max-keys", "${options.max_keys}"),
     ]
@@ -480,7 +489,7 @@ pub fn Client.complete_multipart(
         payload,
         body: .Bytes { data: xml_body },
         response_cap: cap,
-        timeout_kind: .Buffered,
+        timeout_kind: .Streaming,
         url_error_kind: .InvalidKey,
     })?
     let opened = open_request(req)?
@@ -529,7 +538,8 @@ pub fn Client.abort_multipart(
 /// Uploads `body` as a multipart upload with `part_bytes >= 5_242_880` (5 MiB) and at most
 /// `10_000` parts. Applies `options.payload_mode` to each part and `options.precondition` to the
 /// completing request. Best-effort aborts the upload if any part or completion fails, returning
-/// the original error.
+/// the original error (if the enclosing scope is already cancelled, the abort request may also fail
+/// and leave uploaded parts on the server).
 pub fn Client.put_multipart(
     c: Client,
     bucket: str,
@@ -749,108 +759,19 @@ priv fn parse_ascii_u64(s: str) -> Option<u64> {
 }
 
 priv fn parse_endpoint(endpoint: str, tls: TlsPolicy) -> (http.Scheme, str, bool) fails { Error } {
-    for i in 0..endpoint.len() {
-        let b = endpoint.byte(i)
-        if b <= 0x20 || b == 0x7f || b == '\\' || b == '@' {
-            fail make_error(.InvalidConfig, "endpoint contains an invalid character")
-        }
+    let ep = s3.sigv4.Endpoint.parse(endpoint) catch {
+        err => fail map_sigv4_error(err, .InvalidConfig),
     }
-    let parsed: std.url.View = try {
-        std.url.parse_view(endpoint)?
-    } catch {
-        std.Malformed { .. } => fail make_error(.InvalidConfig, "endpoint is not a valid URL"),
-    }
-    let (scheme, default_port): (http.Scheme, u16) = if std.text.eq_ignore_ascii_case(parsed.scheme, "https") {
-        (.Https, 443)
-    } else if std.text.eq_ignore_ascii_case(parsed.scheme, "http") {
+    let scheme: http.Scheme = if ep.scheme == "https" {
+        .Https
+    } else {
         if tls is .RequireHttps {
             fail make_error(.InvalidConfig, "endpoint must use https:// when tls is RequireHttps")
         }
-        (.Http, 80)
-    } else {
-        fail make_error(.InvalidConfig, "endpoint must start with http:// or https://")
+        .Http
     }
-    if !parsed.userinfo.is_empty() {
-        fail make_error(.InvalidConfig, "endpoint must not contain userinfo")
-    }
-    if parsed.host.is_empty() || parsed.host == "[]" {
-        fail make_error(.InvalidConfig, "endpoint host must not be empty")
-    }
-    if parsed.query is .Some || parsed.fragment is .Some {
-        fail make_error(.InvalidConfig, "endpoint must not contain a query or fragment")
-    }
-    if parsed.path != "/" {
-        fail make_error(.InvalidConfig, "endpoint must not contain a path")
-    }
-    // `parse_view` treats an empty port (`host:`) as `.None`; reject a bare trailing colon.
-    if endpoint.ends_with(":") || endpoint.ends_with(":/") {
-        fail make_error(.InvalidConfig, "endpoint port must not be empty")
-    }
-    let host: str = std.text.ascii_lower_str(parsed.host.to_owned())
-    let is_ip = host.byte(0) == '[' || (try std.sys.Ipv4Addr.parse(host)) is .Ok { .. }
-    let authority = match parsed.port {
-        .Some(0) => fail make_error(.InvalidConfig, "endpoint port must not be 0"),
-        .Some(port) => if port == default_port { host } else { "${host}:${port}" },
-        .None => host,
-    }
-    (scheme, authority, is_ip)
-}
-
-priv fn has_control_byte(s: str) -> bool {
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b < 0x20 || b == 0x7f { return true }
-    }
-    false
-}
-
-priv fn has_cr_lf_nul(s: str) -> bool {
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '\r' || b == '\n' || b == 0 { return true }
-    }
-    false
-}
-
-priv fn validate_region(region_name: str) fails { Error } {
-    if region_name.is_empty() {
-        fail make_error(.InvalidConfig, "region_name must not be empty")
-    }
-    for i in 0..region_name.len() {
-        let b = region_name.byte(i)
-        if b <= 0x20 || b >= 0x7f || b == '/' || b == ',' {
-            fail make_error(.InvalidConfig, "region_name contains an invalid byte")
-        }
-    }
-}
-
-priv fn validate_credentials(credentials: s3.sigv4.Credentials) fails { Error } {
-    let key_id = credentials.access_key_id
-    if key_id.is_empty() {
-        fail make_error(.InvalidConfig, "access_key_id must not be empty")
-    }
-    for i in 0..key_id.len() {
-        let b = key_id.byte(i)
-        if b <= 0x20 || b >= 0x7f || b == '/' || b == ',' {
-            fail make_error(.InvalidConfig, "access_key_id contains an invalid byte")
-        }
-    }
-    let secret = credentials.secret_access_key.expose()
-    if secret.is_empty() || has_control_byte(secret) {
-        fail make_error(.InvalidConfig, "secret_access_key is empty or contains a control byte")
-    }
-    if credentials.session_token is .Some(token) {
-        let raw = token.expose()
-        if raw.is_empty() {
-            fail make_error(.InvalidConfig, "session_token must not be empty")
-        }
-        for i in 0..raw.len() {
-            let b = raw.byte(i)
-            if b <= 0x20 || b == 0x7f {
-                fail make_error(.InvalidConfig, "session_token contains a space or control byte")
-            }
-        }
-    }
+    let is_ip = ep.host.byte(0) == '[' || (try std.sys.Ipv4Addr.parse(ep.host)) is .Ok { .. }
+    (scheme, ep.authority, is_ip)
 }
 
 priv fn is_bucket_edge_byte(b: u8) -> bool {
@@ -902,7 +823,7 @@ priv fn validate_key(key: str) fails { Error } {
 }
 
 priv fn validate_query_value(value: str, label: str) fails { Error } {
-    if has_cr_lf_nul(value) {
+    if value.contains("\r") || value.contains("\n") || value.contains("\0") {
         fail make_error(.InvalidConfig, "${label} must not contain CR, LF, or NUL")
     }
 }
@@ -911,7 +832,7 @@ priv fn validate_upload_id(upload_id: str) fails { Error } {
     if upload_id.is_empty() {
         fail make_error(.InvalidPart, "upload_id must not be empty")
     }
-    if has_cr_lf_nul(upload_id) {
+    if upload_id.contains("\r") || upload_id.contains("\n") || upload_id.contains("\0") {
         fail make_error(.InvalidPart, "upload_id must not contain CR, LF, or NUL")
     }
 }
@@ -1026,46 +947,6 @@ priv fn object_target(c: Client, bucket: str, key: str) -> Target fails { Error 
     }
 }
 
-priv fn encode_component(value: str) -> str {
-    let out = std.text.with_capacity(value.len())
-    std.enc.push_percent(mut out, value, .Component)
-    out
-}
-
-priv fn build_wire_url(scheme: http.Scheme, target: Target, query: [(str, str)]) -> str {
-    let out = std.text.with_capacity(target.host.len() + target.raw_path.len() + 16)
-    out.push(scheme_prefix(scheme))
-    out.push(target.host)
-    let start: u64 = 1
-    for i in 1..=target.raw_path.len() {
-        if i == target.raw_path.len() || target.raw_path.byte(i) == '/' {
-            out.push_byte('/')
-            std.enc.push_percent(mut out, target.raw_path[start..i], .Component)
-            start = i + 1
-        }
-    }
-    if !query.is_empty() {
-        let pairs: Vec<(str, str)> = Vec.with_capacity(query.len())
-        for (k, v) in query {
-            pairs.push((encode_component(k), encode_component(v)))
-        }
-        pairs.sort_by { a, b =>
-            match a.0.cmp(b.0) {
-                .Equal => a.1.cmp(b.1),
-                ord => ord,
-            }
-        }
-        out.push_byte('?')
-        for i in 0..pairs.len() {
-            if i > 0 { out.push_byte('&') }
-            out.push(pairs[i].0)
-            out.push_byte('=')
-            out.push(pairs[i].1)
-        }
-    }
-    out
-}
-
 priv fn client_timeout(c: Client, kind: TimeoutKind) -> http.ClientTimeout {
     let base = match kind {
         .Buffered => http.ClientTimeout.default(),
@@ -1103,16 +984,16 @@ priv fn build_signed_request(
         timeout_kind,
         url_error_kind,
     } = move spec
+    let Target { host, raw_path } = move target
     let sign_headers: Vec<(str, str)> = Vec.with_capacity(headers.len() + 1)
-    sign_headers.push(("host", target.host.clone()))
+    sign_headers.push(("host", host.clone()))
     for (name, value) in headers {
         sign_headers.push((name.clone(), value.clone()))
     }
-    let url = build_wire_url(c.scheme, target, query.view_of())
     let scope = s3.sigv4.Scope { region_name: c.region_name.clone() }
     let input = s3.sigv4.SignInput {
         method: http.method_name(method),
-        path: target.raw_path,
+        path: raw_path,
         query,
         headers: sign_headers,
         payload,
@@ -1120,6 +1001,11 @@ priv fn build_signed_request(
     }
     let signed = s3.sigv4.sign(c.credentials, scope, input, .Single) catch {
         err => fail map_sigv4_error(err, url_error_kind),
+    }
+    let url = if signed.canonical_query.is_empty() {
+        "${scheme_prefix(c.scheme)}${host}${signed.wire_path}"
+    } else {
+        "${scheme_prefix(c.scheme)}${host}${signed.wire_path}?${signed.canonical_query}"
     }
     // `http.Client` owns the wire `Host` header and rejects caller-supplied copies.
     let wire_headers = http.ClientHeaders.new()
@@ -1376,10 +1262,16 @@ priv fn verify_range_response(range: ByteRange, status: u16, headers: http.Clien
             if start != lo || end > hi {
                 fail make_error(.InvalidRange, "Content-Range does not match requested inclusive range")
             }
+            if total is .Some(t) && end != std.num.min<u64>(hi, t - 1) {
+                fail make_error(.InvalidRange, "Content-Range is shorter than requested inclusive range")
+            }
         },
         .From(lo) => {
             if start != lo {
                 fail make_error(.InvalidRange, "Content-Range does not match requested start offset")
+            }
+            if total is .Some(t) && end + 1 != t {
+                fail make_error(.InvalidRange, "Content-Range is shorter than remaining object length")
             }
         },
         .Suffix(n) => {

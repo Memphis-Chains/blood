@@ -41,8 +41,9 @@ let obj = client.get("example-bucket", "notes/hello.txt")?
   `AddressingStyle.VirtualHosted` rejects IP-literal endpoints and dotted bucket names over HTTPS.
   Keys must be `1..=1024` UTF-8 bytes and reject CR, LF, NUL, `?`, and `#` (matching
   `s3.sigv4.SignInput.path`).
-- **Signing parity:** Paths and sorted query strings are percent-encoded with
-  `std.enc.push_percent(..., .Component)` identically to `s3.sigv4` (`PathEncoding.Single`).
+- **Signing parity:** Endpoint normalization, credential/scope validation, and the wire path and
+  sorted query string come directly from `s3.sigv4` (`Endpoint.parse`, `Credentials.validate`,
+  `Scope.validate`, and `SignedHeaders.{wire_path, canonical_query}` under `PathEncoding.Single`).
   `range`, `if-match`, `if-none-match`, `content-type`, `cache-control`, and `x-amz-meta-*` are
   always signed. Non-empty uploads without an explicit `content_type` send and sign
   `application/octet-stream`. `delete_many` signs `x-amz-checksum-sha256` (base64 SHA-256 of the
@@ -52,8 +53,10 @@ let obj = client.get("example-bucket", "notes/hello.txt")?
   `Inclusive` / `From` with `lo > 0` and all `Suffix` requests require HTTP `206` and a matching
   `Content-Range` header (both `get` and `get_stream`). Response bodies are strictly capped inside
   the read loop (`64 KiB` error XML, `256 KiB` multipart XML, `2 MiB` delete XML, `8 MiB` list XML,
-  clamped by `Config.max_response_bytes` for non-error responses). `list` rejects `max_keys`
-  outside `1..=1000` with `Error.Kind.InvalidConfig`.
+  clamped by `Config.max_response_bytes` for non-error responses). `list` always sends `encoding-type=url`, decodes `Key` and
+  `CommonPrefixes/Prefix` when `<EncodingType>url</EncodingType>` is returned (leaving
+  `NextContinuationToken` untouched), and rejects `max_keys` outside `1..=1000` with
+  `Error.Kind.InvalidConfig`.
 - **Multipart:** `complete_multipart` requires `1..=10_000` strictly ascending parts with non-empty
   ETags and inspects the XML root even on HTTP `200 OK` to surface embedded `<Error>` responses.
   `put_multipart` requires `part_bytes >= 5_242_880` (5 MiB) and at most `10_000` parts, and

@@ -381,11 +381,20 @@ priv enum ListSection {
     Other
 }
 
+priv fn decode_list_url_field(raw: str) -> str fails { Error } {
+    let out = std.text.with_capacity(raw.len())
+    std.enc.push_percent_decode_form(mut out, raw) catch {
+        std.Malformed { .. } => fail make_error(.InvalidXml, "invalid URL-encoded field in ListBucketResult"),
+    }
+    out
+}
+
 priv fn parse_list_xml(bytes: [u8], max_bytes: u64) -> ListPage fails { Error } {
     let cur = xml_cursor_open(bytes, max_bytes)?
     let objects: Vec<ObjectSummary> = []
     let common_prefixes: Vec<str> = []
     let next_token: Option<str> = .None
+    let encoding_type: Option<str> = .None
     let is_truncated = false
     let section: ListSection = .Root
     let field = ""
@@ -421,7 +430,7 @@ priv fn parse_list_xml(bytes: [u8], max_bytes: u64) -> ListPage fails { Error } 
                         section = .CommonPrefixes
                         cur_prefix = .None
                         field = ""
-                    } else if local == "IsTruncated" || local == "NextContinuationToken" {
+                    } else if local == "IsTruncated" || local == "NextContinuationToken" || local == "EncodingType" {
                         section = .Root
                         field = local
                         text = ""
@@ -498,6 +507,11 @@ priv fn parse_list_xml(bytes: [u8], max_bytes: u64) -> ListPage fails { Error } 
                                 else { fail make_error(.InvalidXml, "invalid <IsTruncated> in ListBucketResult") }
                             } else if field == "NextContinuationToken" && !text.is_empty() {
                                 next_token = .Some(text.clone())
+                            } else if field == "EncodingType" {
+                                let trimmed = std.text.trim(text)
+                                if !trimmed.is_empty() {
+                                    encoding_type = .Some(trimmed.clone())
+                                }
                             }
                         },
                         .Other => (),
@@ -508,6 +522,17 @@ priv fn parse_list_xml(bytes: [u8], max_bytes: u64) -> ListPage fails { Error } 
                 }
                 depth = d - 1
             },
+        }
+    }
+    if encoding_type is .Some(enc) {
+        if enc != "url" {
+            fail make_error(.InvalidXml, "unsupported <EncodingType> in ListBucketResult")
+        }
+        for i in 0..objects.len() {
+            objects[i].key = decode_list_url_field(objects[i].key)?
+        }
+        for i in 0..common_prefixes.len() {
+            common_prefixes[i] = decode_list_url_field(common_prefixes[i])?
         }
     }
     ListPage { objects, common_prefixes, next_token, is_truncated }

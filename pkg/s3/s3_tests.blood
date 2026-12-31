@@ -396,7 +396,7 @@ test "list sends ListObjectsV2 query and parses objects, prefixes, and paginatio
         let xml_body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>true</IsTruncated><NextContinuationToken>tok&amp;2</NextContinuationToken><Contents><Key>logs/a.txt</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>&quot;111&quot;</ETag><Size>12</Size><StorageClass>STANDARD</StorageClass></Contents><CommonPrefixes><Prefix>logs/2026/</Prefix></CommonPrefixes></ListBucketResult>"
         http.ClientStubCtrl.on(
             .Get,
-            .Target { target: "/?continuation-token=tok1&delimiter=%2F&list-type=2&max-keys=50&prefix=logs%2F&start-after=logs%2F0" },
+            .Target { target: "/?continuation-token=tok1&delimiter=%2F&encoding-type=url&list-type=2&max-keys=50&prefix=logs%2F&start-after=logs%2F0" },
             200,
             xml_body,
         )
@@ -417,6 +417,24 @@ test "list sends ListObjectsV2 query and parses objects, prefixes, and paginatio
             last_modified: .Some("2026-01-01T00:00:00Z"),
             storage_class: .Some("STANDARD"),
         }]
+
+        // encoding-type=url decodes Key and CommonPrefixes/Prefix (even when <EncodingType> trails
+        // <Contents>), handles XML 1.0-forbidden bytes like \x01 and '+' as space, and leaves
+        // NextContinuationToken untouched.
+        let enc_xml = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok+2%2F</NextContinuationToken><Contents><Key>a%01b</Key><Size>3</Size></Contents><Contents><Key>dir+one/x%2By%25z.txt</Key><Size>4</Size></Contents><CommonPrefixes><Prefix>dir+one%2F</Prefix></CommonPrefixes><EncodingType>url</EncodingType></ListBucketResult>"
+        http.ClientStubCtrl.on(.Get, .Target { target: "/?encoding-type=url&list-type=2&max-keys=20" }, 200, enc_xml)
+        let enc_page = c.list("mybucket", ListOptions { max_keys: 20 })?
+        assert enc_page.objects.len() == 2
+        assert enc_page.objects[0].key == "a\x01b"
+        assert enc_page.objects[1].key == "dir one/x+y%z.txt"
+        assert enc_page.common_prefixes == ["dir one/"]
+        assert enc_page.next_token == .Some("tok+2%2F")
+
+        // Bad percent-escape and unsupported EncodingType fail with InvalidXml.
+        http.ClientStubCtrl.on(.Get, .Target { target: "/?encoding-type=url&list-type=2&max-keys=21" }, 200, "<ListBucketResult><EncodingType>url</EncodingType><Contents><Key>a%ZZb</Key><Size>1</Size></Contents></ListBucketResult>")
+        expect_err_kind(try c.list("mybucket", ListOptions { max_keys: 21 }), .InvalidXml)
+        http.ClientStubCtrl.on(.Get, .Target { target: "/?encoding-type=url&list-type=2&max-keys=22" }, 200, "<ListBucketResult><EncodingType>other</EncodingType></ListBucketResult>")
+        expect_err_kind(try c.list("mybucket", ListOptions { max_keys: 22 }), .InvalidXml)
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }
@@ -455,6 +473,9 @@ test "ByteRange validates inputs, requires 206 and matching Content-Range, and e
         http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/bad-cr" }, 206, move bad_cr, std.bytes.of_str("012")))
         expect_err_kind(try c.get("mybucket", "bad-cr", GetOptions { range: .Some(.Inclusive { lo: 2, hi: 4 }) }), .InvalidRange)
         expect_err_kind(try c.get("mybucket", "bad-cr", GetOptions { range: .Some(.Suffix(3)) }), .InvalidRange)
+        // Short inclusive/from 206 rejected when total shows more bytes were available.
+        expect_err_kind(try c.get("mybucket", "bad-cr", GetOptions { range: .Some(.Inclusive { lo: 0, hi: 5 }) }), .InvalidRange)
+        expect_err_kind(try c.get("mybucket", "bad-cr", GetOptions { range: .Some(.From(0)) }), .InvalidRange)
 
         // Valid Suffix 206 accepted (including when n > total).
         let suf_cr = make_headers([("content-range", "bytes 7-9/10")])?
@@ -476,7 +497,7 @@ test "ByteRange validates inputs, requires 206 and matching Content-Range, and e
         // Oversized body and oversized XML hit LimitExceeded (and close handles).
         expect_err_kind(try small.get("mybucket", "full"), .LimitExceeded)
         expect_err_kind(try c.get("mybucket", "full", GetOptions { range: .Some(.Inclusive { lo: 0, hi: 2 }) }), .LimitExceeded)
-        http.ClientStubCtrl.on(.Get, .Target { target: "/?list-type=2&max-keys=1000" }, 200, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/?encoding-type=url&list-type=2&max-keys=1000" }, 200, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
         expect_err_kind(try small.list("mybucket"), .LimitExceeded)
         assert http.ClientStubCtrl.open_body_count() == 0
     }
@@ -622,12 +643,14 @@ test "error mapping, malformed XML, request-id fallback, and secret redaction" {
         crypto.Unaudited,
         std.sys.Clock.Fixed,
     } {
-        let cases: [(str, u16, str, Error.Kind, bool); 8] = [
+        let cases: [(str, u16, str, Error.Kind, bool); 10] = [
             ("/e404", 404, "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>", .NotFound, false),
             ("/e403", 403, "<Error><Code>SignatureDoesNotMatch</Code></Error>", .AccessDenied, false),
+            ("/e408", 408, "", .Service, true),
             ("/e412", 412, "", .PreconditionFailed, false),
             ("/e409", 409, "<Error><Code>ConditionalRequestConflict</Code></Error>", .Conflict, false),
             ("/e429", 429, "", .RateLimited, true),
+            ("/e501", 501, "<Error><Code>NotImplemented</Code></Error>", .Service, false),
             ("/e503", 503, "<Error><Code>SlowDown</Code></Error>", .RateLimited, true),
             ("/e416", 416, "<Error><Code>InvalidRange</Code></Error>", .InvalidRange, false),
             ("/e500", 500, "<not-valid-xml", .Service, true),
@@ -647,9 +670,9 @@ test "error mapping, malformed XML, request-id fallback, and secret redaction" {
         }
 
         // Malformed XML and DOCTYPE on 200 list fail InvalidXml.
-        http.ClientStubCtrl.on(.Get, .Target { target: "/?list-type=2&max-keys=10" }, 200, "<ListBucketResult><Contents></ListBucketResult>")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/?encoding-type=url&list-type=2&max-keys=10" }, 200, "<ListBucketResult><Contents></ListBucketResult>")
         expect_err_kind(try c.list("mybucket", ListOptions { max_keys: 10 }), .InvalidXml)
-        http.ClientStubCtrl.on(.Get, .Target { target: "/?list-type=2&max-keys=11" }, 200, "<!DOCTYPE foo><ListBucketResult/>")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/?encoding-type=url&list-type=2&max-keys=11" }, 200, "<!DOCTYPE foo><ListBucketResult/>")
         expect_err_kind(try c.list("mybucket", ListOptions { max_keys: 11 }), .InvalidXml)
 
         // Transport errors never leak query strings, URLs, or secrets.
@@ -699,6 +722,8 @@ test "error mapping, malformed XML, request-id fallback, and secret redaction" {
         assert !make_error(.Service, "x").retryable
         assert build_service_error(200, .Some(ParsedError { code: .Some("ServiceUnavailable"), message: .None, request_id: .None }), .None).retryable
         assert !build_service_error(400, .None, .None).retryable
+        assert Error.from_http(.Response { method: .Get, url: url.clone(), status: 408, headers: http.ClientHeaders.new(), body: [], kind: .Status }).retryable
+        assert !Error.from_http(.Response { method: .Get, url: url.clone(), status: 501, headers: http.ClientHeaders.new(), body: [], kind: .Status }).retryable
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }
