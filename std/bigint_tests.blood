@@ -2121,3 +2121,131 @@ test "is_power_of_two and trailing_zeros cover zero, signs, and multi-limb bound
         assert inspect_pow2_tz_zero_alloc(cases[i].0.neg()) == (false, .Some(cases[i].1))
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn checked_pow_fails_zero_alloc(base: std.bigint.BigInt, exp: u32) -> bool {
+    try { let _ = base.checked_pow(exp)?; false } catch { std.Overflow {} => true }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn checked_shl_fails_zero_alloc(x: std.bigint.BigInt, bits: u64) -> bool {
+    try { let _ = x.checked_shl(bits)?; false } catch { std.Overflow {} => true }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn from_f64_small_zero_alloc(x: f64) -> bool {
+    try { let v: std.bigint.BigInt = std.bigint.BigInt.from_f64(x)?; v.is_zero() && !v.is_neg() } catch { std.Overflow {} => false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn from_f64_rejects_zero_alloc(x: f64) -> bool {
+    try { let _ = std.bigint.BigInt.from_f64(x)?; false } catch { std.Overflow {} => true }
+}
+
+test "checked_pow matches pow and fails Overflow before allocating past MAX_LIMBS" {
+    assert bi(0).checked_pow(0u32)? == std.bigint.BigInt.one()
+    assert bi(0).checked_pow(std.u32.MAX)? == std.bigint.BigInt.zero()
+    assert bi(1).checked_pow(std.u32.MAX)? == std.bigint.BigInt.one()
+    assert bi(-1).checked_pow(std.u32.MAX)? == bi(-1)
+    assert bi(-1).checked_pow(std.u32.MAX - 1u32)? == bi(1)
+    assert bi(2).checked_pow(0u32)? == bi(1)
+    assert bi(2).checked_pow(1u32)? == bi(2)
+    assert bi(-3).checked_pow(3u32)? == bi(-27)
+    let bases: Vec<std.bigint.BigInt> = [
+        bi(2),
+        bi(-2),
+        bi(3),
+        bi(-3),
+        two_pow(32).add(bu(5)).neg(),
+        pseudo(13u64, 3u64),
+    ]
+    let exps: [u32; 11] = [0u32, 1u32, 2u32, 3u32, 5u32, 16u32, 17u32, 0x15u32, 0x1fu32, 63u32, 64u32]
+    for bi_idx in 0..bases.len() {
+        let base: std.bigint.BigInt = bases[bi_idx].clone()
+        for ei in 0..exps.len() {
+            assert base.checked_pow(exps[ei])? == base.pow(exps[ei])
+        }
+    }
+    let max_limb_pow_exp: u32 = (std.bigint.MAX_LIMBS * 32u64 + 1u64).to_u32()
+    assert checked_pow_fails_zero_alloc(bi(2), max_limb_pow_exp)
+    assert checked_pow_fails_zero_alloc(bi(2), std.u32.MAX)
+    assert checked_pow_fails_zero_alloc(bi(-2), std.u32.MAX)
+}
+
+test "checked_shl matches shl and fails Overflow before allocating past MAX_LIMBS" {
+    assert bu(0).checked_shl(std.u64.MAX)? == std.bigint.BigInt.zero()
+    assert bu(0).checked_shl(0u64)? == std.bigint.BigInt.zero()
+    assert bi(7).checked_shl(0u64)? == bi(7)
+    assert bi(-7).checked_shl(0u64)? == bi(-7)
+    assert bu(1).checked_shl(63u64)? == bu(1u64 << 63)
+    assert bu(1).checked_shl(64u64)? == two_pow(64)
+    assert bi(-3).checked_shl(100u64)? == bi(-3).shl(100u64)
+    let vals: Vec<std.bigint.BigInt> = [
+        bu(1),
+        bi(-1),
+        bu(std.u64.MAX),
+        two_pow(64).add(bu(3)),
+        pseudo(29u64, 4u64).neg(),
+    ]
+    let shifts: [u64; 8] = [0u64, 1u64, 7u64, 63u64, 64u64, 65u64, 127u64, 300u64]
+    for vi in 0..vals.len() {
+        let v: std.bigint.BigInt = vals[vi].clone()
+        for si in 0..shifts.len() {
+            assert v.checked_shl(shifts[si])? == v.shl(shifts[si])
+        }
+    }
+    let max_bits: u64 = std.bigint.MAX_LIMBS * 64u64
+    assert checked_shl_fails_zero_alloc(bu(1), max_bits)
+    assert checked_shl_fails_zero_alloc(bu(1), max_bits + 1u64)
+    assert checked_shl_fails_zero_alloc(bu(2), max_bits - 1u64)
+    assert checked_shl_fails_zero_alloc(bi(-1), std.u64.MAX)
+}
+
+test "from_f64 truncates finite floats toward zero, preserves extremes, and rejects NaN and infinities" {
+    assert std.bigint.BigInt.from_f64(0.0)? == std.bigint.BigInt.zero()
+    assert std.bigint.BigInt.from_f64(-0.0)? == std.bigint.BigInt.zero()
+    assert from_f64_small_zero_alloc(0.0)
+    assert from_f64_small_zero_alloc(-0.0)
+    assert from_f64_small_zero_alloc(std.f64.from_bits(0x0000_0000_0000_0001))
+    assert from_f64_small_zero_alloc(std.f64.from_bits(0x8000_0000_0000_0001))
+    assert from_f64_small_zero_alloc(std.f64.from_bits(0x000f_ffff_ffff_ffff))
+    assert from_f64_small_zero_alloc(std.f64.from_bits(0x800f_ffff_ffff_ffff))
+    assert from_f64_small_zero_alloc(std.f64.MIN_POSITIVE)
+    assert from_f64_small_zero_alloc(-std.f64.MIN_POSITIVE)
+    assert from_f64_small_zero_alloc(std.f64.from_bits(0x3fef_ffff_ffff_ffff))
+    assert from_f64_small_zero_alloc(std.f64.from_bits(0xbfef_ffff_ffff_ffff))
+    assert std.bigint.BigInt.from_f64(1.0)? == bi(1)
+    assert std.bigint.BigInt.from_f64(-1.0)? == bi(-1)
+    assert std.bigint.BigInt.from_f64(1.9)? == bi(1)
+    assert std.bigint.BigInt.from_f64(-1.9)? == bi(-1)
+    assert std.bigint.BigInt.from_f64(2.9)? == bi(2)
+    assert std.bigint.BigInt.from_f64(-2.9)? == bi(-2)
+    let exact: Vec<std.bigint.BigInt> = [
+        bu((1u64 << 52) - 1u64),
+        bu(1u64 << 52),
+        bu((1u64 << 53) - 1u64),
+        bu(1u64 << 53),
+        bu(1u64 << 63),
+        two_pow(64),
+        two_pow(64).add(bu(4096)),
+        two_pow(115),
+        two_pow(116),
+    ]
+    for i in 0..exact.len() {
+        let v: std.bigint.BigInt = exact[i].clone()
+        let f: f64 = v.to_f64()
+        assert std.bigint.BigInt.from_f64(f)? == v
+        assert std.bigint.BigInt.from_f64(-f)? == v.neg()
+    }
+    assert std.bigint.BigInt.from_f64(two_pow(1023).to_f64())? == two_pow(1023)
+    assert std.bigint.BigInt.from_f64(-two_pow(1023).to_f64())? == two_pow(1023).neg()
+    let max_big: std.bigint.BigInt = std.bigint.BigInt.from_f64(std.f64.MAX)?
+    assert max_big.bit_len() == 1024u64 && max_big.to_f64() == std.f64.MAX
+    let min_big: std.bigint.BigInt = std.bigint.BigInt.from_f64(std.f64.MIN)?
+    assert min_big.bit_len() == 1024u64 && min_big.is_neg() && min_big.to_f64() == std.f64.MIN
+    assert from_f64_rejects_zero_alloc(std.f64.NAN)
+    assert from_f64_rejects_zero_alloc(std.f64.from_bits(0xfff8_0000_0000_0001))
+    assert from_f64_rejects_zero_alloc(std.f64.from_bits(0x7ff0_0000_0000_0001))
+    assert from_f64_rejects_zero_alloc(std.f64.INFINITY)
+    assert from_f64_rejects_zero_alloc(std.f64.NEG_INFINITY)
+}

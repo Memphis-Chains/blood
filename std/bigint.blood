@@ -19,8 +19,9 @@ pub struct BigInt {
     priv limbs: Vec<u64>,
 }
 
-/// Maximum `u64` limb count permitted by [[BigInt.shl]] and [[BigInt.pow]] (8,388,608 limbs =
-/// 536,870,912 bits / 64 MiB), preventing runaway multi-exabyte allocation on unbounded shifts.
+/// Maximum `u64` limb count permitted by [[BigInt.shl]], [[BigInt.pow]], [[BigInt.checked_shl]]
+/// and [[BigInt.checked_pow]] (8,388,608 limbs = 536,870,912 bits / 64 MiB), preventing runaway
+/// multi-exabyte allocation on unbounded shifts.
 pub const MAX_LIMBS: u64 = 8_388_608;
 
 priv const KARATSUBA_MIN: u64 = 20;
@@ -297,6 +298,32 @@ pub fn BigInt.from_i64(n: i64) -> BigInt {
     } else {
         BigInt { neg: n < 0, limbs: [std.i64.unsigned_abs(n)] }
     }
+}
+
+/// Converts a finite IEEE-754 binary64 value to `BigInt`, truncating any fractional part toward
+/// zero (`-0.0`, subnormals, and `|x| < 1.0` return canonical `0`). Fails `std.Overflow` on NaN
+/// and `±infinity`.
+pub fn BigInt.from_f64(x: f64) -> BigInt fails { std.Overflow } {
+    let bits: u64 = x.to_bits()
+    let exp: u64 = (bits >> 52u64) & 0x7ffu64
+    if exp == 0x7ffu64 { fail std.Overflow {} }
+    if exp < 1023u64 { return BigInt.zero() }
+    let mant: u64 = (bits & 0x000f_ffff_ffff_ffffu64) | (1u64 << 52u64)
+    let neg: bool = (bits & std.f64.SIGN) != 0u64
+    let e: u64 = exp - 1023u64
+    if e <= 52u64 {
+        return BigInt { neg, limbs: [mant >> (52u64 - e)] }
+    }
+    let shift: u64 = e - 52u64
+    let word: u64 = shift >> 6u64
+    let r: u64 = shift & 63u64
+    let lo: u64 = mant << r
+    let hi: u64 = if r == 0u64 { 0u64 } else { mant >> (64u64 - r) }
+    let total: u64 = word + (if hi != 0u64 { 2u64 } else { 1u64 })
+    let limbs: Vec<u64> = Vec.filled<u64>(total, 0u64)
+    limbs[word] = lo
+    if hi != 0u64 { limbs[word + 1u64] = hi }
+    make_bigint(if neg { Sign.Neg } else { Sign.Pos }, move limbs)
 }
 
 pub fn BigInt.is_zero(x: BigInt) -> bool {
