@@ -1,8 +1,10 @@
 name: CI macOS
 
 # Hourly SHA-gated macOS arm64 Stage-2 self-build and arm64 query development stack on dev.
-# Skips on schedule when dev HEAD was already tested by a completed (non-cancelled, non-skipped)
-# run so a failing commit is not retried every hour. Manual dispatch always runs.
+# On schedule (run_attempt 1), skips when dev HEAD already completed a scheduled run with
+# conclusion success (exits 0) or failure (exits 1 so a red SHA is not masked as green and is not
+# rebuilt every hour). Cancelled, skipped, startup_failure, timed_out, and action_required runs
+# do not count as tested. Re-runs (run_attempt > 1) and manual dispatches always run.
 on:
   schedule:
     - cron: '27 * * * *'
@@ -32,15 +34,31 @@ jobs:
           SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "schedule" ]; then
-            seen=$(gh api "repos/$REPO/actions/workflows/ci-macos.yml/runs?branch=dev&per_page=50" \
-              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0].head_sha // empty" || true)
-            if [ "$seen" = "$SHA" ]; then
-              echo "run=false" >> "$GITHUB_OUTPUT"
-              echo "dev is still at ${SHA:0:9}, already tested by a prior run." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
+          if [ "$EVENT" = "schedule" ] && [ "$RUN_ATTEMPT" = "1" ]; then
+            runs_json=$(gh api "repos/$REPO/actions/workflows/ci-macos.yml/runs?event=schedule&branch=dev&per_page=50" 2>/dev/null || true)
+            if [ -n "$runs_json" ]; then
+              # Prefer any prior success (so a re-run that turned green clears an older failure);
+              # for failures, pick the oldest matching run so the link points at the real build log.
+              head_ok=$(jq -r --argjson rid "$RUN_ID" --arg sha "$SHA" \
+                '[.workflow_runs[]? | select(.id != $rid and .status == "completed" and .conclusion == "success" and .head_sha == $sha)][0].id // empty' \
+                <<< "$runs_json" 2>/dev/null || true)
+              if [ -n "$head_ok" ]; then
+                echo "run=false" >> "$GITHUB_OUTPUT"
+                echo "dev is still at ${SHA:0:9}, already passed scheduled run https://github.com/$REPO/actions/runs/$head_ok." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              head_fail=$(jq -r --argjson rid "$RUN_ID" --arg sha "$SHA" \
+                '[.workflow_runs[]? | select(.id != $rid and .status == "completed" and .conclusion == "failure" and .head_sha == $sha)][-1].id // empty' \
+                <<< "$runs_json" 2>/dev/null || true)
+              if [ -n "$head_fail" ]; then
+                echo "run=false" >> "$GITHUB_OUTPUT"
+                echo "::error::dev is still at ${SHA:0:9}, which failed scheduled run $head_fail (skipping duplicate hourly run; re-run or dispatch manually to retry)."
+                echo "dev is still at ${SHA:0:9}, which failed prior scheduled run https://github.com/$REPO/actions/runs/$head_fail. Skipping duplicate hourly build; re-run or dispatch manually to retry." >> "$GITHUB_STEP_SUMMARY"
+                exit 1
+              fi
             fi
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
