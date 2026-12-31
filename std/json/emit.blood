@@ -631,8 +631,8 @@ pub fn std.json.push_escape_byte(mut out: std.bytes.Bytes, c: u8) {
     }
 }
 
-/// Options controlling optional JSON string escapes beyond RFC 8259's mandatory set
-/// (`0x00..=0x1f`, `"`, and `\`).
+/// Options controlling optional JSON string escapes and C0 escape formatting beyond RFC 8259's
+/// mandatory defaults (`0x00..=0x1f`, `"`, and `\`).
 @derive(std.Eq, std.Show, Copy)
 pub struct std.json.PutStrOptions {
     /// Escape ASCII DEL (`0x7f`) as `\u007f` (matches `jq`).
@@ -651,7 +651,8 @@ pub struct std.json.PutStrOptions {
 /// Appends the JSON escape sequence for `c` (`0x00..=0x1f`, `"`, `\`, and `0x7f` DEL as `\u007f`
 /// when `escape_del` is true), writing every other byte (including UTF-8 bytes `>= 0x80`) verbatim.
 /// Options beyond `escape_del` (`escape_non_ascii`, `escape_line_separators`, and
-/// `escape_controls_unicode`) are honored by [[std.json.push_str_bytes_with]].
+/// `escape_controls_unicode`) are honored by [[std.json.push_str_bytes_with]],
+/// [[std.json.push_str_with]], and [[std.json.Writer.str_with]].
 @inline
 pub fn std.json.push_escape_byte_with(mut out: std.bytes.Bytes, c: u8, escape_del: bool) {
     if c == 127u8 && escape_del {
@@ -691,14 +692,9 @@ priv fn swar_esc_del(w: u64, non_ascii: bool) -> u64 {
 }
 
 @inline @overflow(wrap)
-priv fn swar_eq_e2(w: u64) -> u64 {
-    let x: u64 = w ^ 0xe2e2_e2e2_e2e2_e2e2
-    ((x - 0x0101_0101_0101_0101) & ~x) & 0x8080_8080_8080_8080
-}
-
-@inline @overflow(wrap)
 priv fn is_utf8_line_sep(bytes: [u8], at: u64) -> bool {
-    bytes.len - at >= 3 && bytes[at] == 0xe2 && bytes[at + 1] == 0x80 && (bytes[at + 2] | 1) == 0xa9
+    let n: u64 = bytes.len()
+    n >= 3 && at <= n - 3 && bytes[at] == 0xe2 && bytes[at + 1] == 0x80 && (bytes[at + 2] | 1) == 0xa9
 }
 
 @overflow(wrap)
@@ -733,39 +729,36 @@ priv fn find_escape_del(bytes: [u8], from: u64, non_ascii: bool) -> u64 {
 
 @overflow(wrap)
 priv fn find_escape_line_sep(bytes: [u8], from: u64, options: std.json.PutStrOptions) -> u64 {
-    let n: u64 = bytes.len
+    let n: u64 = bytes.len()
     let at: u64 = from
     let escape_del: bool = options.escape_del
     if n >= 32 && at <= n - 32 {
-        let v32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
-        let vq: simd<u8, 32> = std.simd.u8x32.splat(34u8)
-        let vb: simd<u8, 32> = std.simd.u8x32.splat(92u8)
-        let ve2: simd<u8, 32> = std.simd.u8x32.splat(0xe2u8)
-        let v127: simd<u8, 32> = std.simd.u8x32.splat(127u8)
+        let v32: simd<u8, 32> = std.simd.u8x32.splat(32)
+        let vq: simd<u8, 32> = std.simd.u8x32.splat(34)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(92)
+        let ve2: simd<u8, 32> = std.simd.u8x32.splat(0xe2)
+        let v127: simd<u8, 32> = std.simd.u8x32.splat(127)
         while n - at >= 32 {
             let x: simd<u8, 32> = std.simd.u8x32.load(bytes, at)
-            let pm: u32 = if escape_del {
+            let rest: u32 = if escape_del {
                 ((x < v32) | (x == vq) | (x == vb) | (x == ve2) | (x == v127)).bitmask()
             } else {
                 ((x < v32) | (x == vq) | (x == vb) | (x == ve2)).bitmask()
             }
-            if pm != 0u32 {
-                let rest: u32 = pm
-                while rest != 0u32 {
-                    let pos: u64 = at + rest.to_u64().trailing_zeros()
-                    if bytes[pos] != 0xe2u8 || is_utf8_line_sep(bytes, pos) { return pos }
-                    rest = rest & (rest - 1u32)
-                }
+            while rest != 0 {
+                let pos: u64 = at + rest.to_u64().trailing_zeros()
+                if bytes[pos] != 0xe2 || is_utf8_line_sep(bytes, pos) { return pos }
+                rest = rest & (rest - 1)
             }
             at += 32
         }
     }
     while at <= n && n - at >= 8 {
         let w: u64 = std.bytes.load_u64_le(bytes, at)
-        let hits: u64 = (if escape_del { swar_esc_del(w, false) } else { swar_esc(w) }) | swar_eq_e2(w)
+        let hits: u64 = (if escape_del { swar_esc_del(w, false) } else { swar_esc(w) }) | eq_byte_mask_u64(w, 0xe2)
         if hits != 0 {
             let pos: u64 = at + (hits.trailing_zeros() >> 3)
-            if bytes[pos] != 0xe2u8 || is_utf8_line_sep(bytes, pos) { return pos }
+            if bytes[pos] != 0xe2 || is_utf8_line_sep(bytes, pos) { return pos }
             at = pos + 1
             continue
         }
@@ -773,7 +766,7 @@ priv fn find_escape_line_sep(bytes: [u8], from: u64, options: std.json.PutStrOpt
     }
     while at < n {
         let c: u8 = bytes[at]
-        if needs_json_escape(c) || (escape_del && c == 127u8) || (c == 0xe2u8 && is_utf8_line_sep(bytes, at)) { return at }
+        if needs_json_escape(c) || (escape_del && c == 127) || (c == 0xe2 && is_utf8_line_sep(bytes, at)) { return at }
         at += 1
     }
     n
@@ -963,9 +956,8 @@ pub fn std.json.push_str_bytes_with(mut out: std.bytes.Bytes, bytes: [u8], optio
                 push_escape_unit(mut out, 0xdc00u32 | (pair & 0x3ffu32))
             }
             i = esc + dec.len
-        } else if options.escape_line_separators && c == 0xe2u8 && is_utf8_line_sep(bytes, esc) {
-            let unit: u32 = if bytes[esc + 2] == 0xa8u8 { 0x2028u32 } else { 0x2029u32 }
-            push_escape_unit(mut out, unit)
+        } else if options.escape_line_separators && c == 0xe2 && is_utf8_line_sep(bytes, esc) {
+            out.push_str(if bytes[esc + 2] == 0xa8 { "\\u2028" } else { "\\u2029" })
             i = esc + 3
         } else {
             push_escape_byte_options(mut out, c, options)
