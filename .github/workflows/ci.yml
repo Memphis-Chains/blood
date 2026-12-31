@@ -125,7 +125,8 @@ jobs:
 
   # Reads the changed file list via a blobless git diff (zero REST API calls) against the PR/merge
   # base or the prior green scheduled SHA from schedule-gate. A manual dispatch (or a scheduled
-  # bootstrap with no retained green baseline) runs every job.
+  # bootstrap with no retained green baseline) runs every job (except ratchet-diff, which skips
+  # on schedule when there is no prior base).
   scope:
     needs: schedule-gate
     if: (github.repository == 'anomalyco/blood' && github.event_name == 'schedule') || github.event_name == 'workflow_dispatch'
@@ -226,7 +227,8 @@ jobs:
               exit 0
             fi
             # When schedule-gate succeeded and found zero retained green baselines, run a verified
-            # full-coverage bootstrap (every job + full compiler/ and std/ suites in compiler-tests
+            # full-coverage bootstrap (every job except ratchet-diff, plus full compiler/ and std/
+            # suites and the crypto/TLS scrub/nocache pass in compiler-tests
             # + --all-pkgs in apps-check). Otherwise require a valid, fetchable 40-hex baseline.
             if [ "$SCHEDULE_BOOTSTRAP" = true ] && [ -z "$SCHEDULE_BASE" ]; then
               OUT_BOOTSTRAP="true"
@@ -1161,10 +1163,28 @@ jobs:
           SCOPE_COMPILER: ${{ needs.scope.outputs.compiler }}
         run: |
           set -euo pipefail
+          run_crypto_scrub() {
+            local list_file="$1" rc=0
+            LC_ALL=C grep -E '^(std/crypto/|std/os/ktls|std/sys/.*tls_roots|pkg/tls/|pkg/http/tls/)' "$list_file" > "$RUNNER_TEMP/crypto-tests.txt" || rc=$?
+            [ "$rc" -le 1 ] || exit "$rc"
+            if [ -s "$RUNNER_TEMP/crypto-tests.txt" ]; then
+              local ctests=()
+              mapfile -t ctests < "$RUNNER_TEMP/crypto-tests.txt"
+              # Keep the scrub/nocache crypto pass read-only against the already-warmed store.
+              BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood --read-only-store test --all-reaching "${ctests[@]}"
+            fi
+          }
           if [ "$EVENT_NAME" = "schedule" ] && [ "$SCHEDULE_BOOTSTRAP" = "true" ]; then
-            # Full-coverage bootstrap when no prior green scheduled baseline exists: restore apps/
-            # (needed by parse_repo_tests.blood) and run all compiler/ and std/ suites (apps-check
-            # runs --all-pkgs for pkg/ and apps/).
+            # Full-coverage bootstrap when no prior green scheduled baseline exists: run the shared
+            # scrub/nocache crypto/TLS pass against the warmed sparse store first, then restore
+            # apps/ (needed by parse_repo_tests.blood) and run all compiler/ and std/ suites
+            # (apps-check runs --all-pkgs for pkg/ and apps/).
+            git -c core.quotepath=false ls-files -- std/crypto std/os std/sys pkg/tls pkg/http/tls \
+              | LC_ALL=C grep -E '(_tests|_test|_spec|/tests)\.blood$|/tests/.*\.blood$' \
+              | LC_ALL=C grep -vE '(^|/)\.|(^|/)package\.blood$' \
+              | LC_ALL=C sort > "$RUNNER_TEMP/bootstrap-tests.txt"
+            run_crypto_scrub "$RUNNER_TEMP/bootstrap-tests.txt"
+            [ -s "$RUNNER_TEMP/crypto-tests.txt" ] || { echo "::error::no crypto/TLS test files found for bootstrap"; exit 2; }
             GIT_TERMINAL_PROMPT=0 git sparse-checkout disable
             test -f apps/bgrep/package.blood
             blood test --all-reaching compiler/ std/
@@ -1257,12 +1277,7 @@ jobs:
               blood test --all-reaching "${main_tests[@]}"
             fi
           fi
-          grep -E '^(std/crypto/|std/os/ktls|std/sys/.*tls_roots|pkg/tls/|pkg/http/tls/)' "$RUNNER_TEMP/pr-tests.txt" > "$RUNNER_TEMP/crypto-tests.txt" || true
-          if [ -s "$RUNNER_TEMP/crypto-tests.txt" ]; then
-            mapfile -t ctests < "$RUNNER_TEMP/crypto-tests.txt"
-            # Keep the scrub/nocache crypto pass read-only against the already-warmed store.
-            BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood --read-only-store test --all-reaching "${ctests[@]}"
-          fi
+          run_crypto_scrub "$RUNNER_TEMP/pr-tests.txt"
           if [ "${#parse_repo_tests[@]}" -gt 0 ]; then
             GIT_TERMINAL_PROMPT=0 git sparse-checkout disable
             test -f apps/bgrep/package.blood
