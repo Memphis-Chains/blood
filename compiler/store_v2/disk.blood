@@ -179,17 +179,13 @@ pub fn Session.load_page(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.F
 
 pub fn Session.roots(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let head = s.current()
-    s.load_page(fd, mut bfd, head.image.definitions)?
-    s.load_page(fd, mut bfd, head.image.bindings)?
-    s.load_page(fd, mut bfd, head.image.assets)?
-    s.load_page(fd, mut bfd, head.indexes)?
+    for h in snapshot_roots(head) {
+        s.load_page(fd, mut bfd, h)?
+    }
     let ix = s.store.pages.indexes(head) ?? fail DiskFault.Corrupt
-    s.load_page(fd, mut bfd, ix.names)?
-    s.load_page(fd, mut bfd, ix.candidates)?
-    s.load_page(fd, mut bfd, ix.references)?
-    s.load_page(fd, mut bfd, ix.retired)?
-    s.load_page(fd, mut bfd, ix.asset_paths)?
-    s.load_page(fd, mut bfd, ix.members)?
+    for h in index_roots(ix) {
+        s.load_page(fd, mut bfd, h)?
+    }
 }
 
 /// A scrub needs every byte. Read an adjacent run together and drop its
@@ -484,8 +480,8 @@ priv fn audit_session(
     }
 }
 
-/// The reducer is local to recovery. A caller can open a new store, but
-/// cannot apply a WAL frame to any existing Store or Session.
+/// Apply one WAL frame to `store` during recovery or compaction. On `DiskFault.Corrupt`, `store`
+/// may already hold a prefix of `frame.added`, so callers must discard it (matching `tip_replay`).
 pub fn replay(mut store: Store, frame: Frame, prior: Option<Anchor>, raw: [u8], end: u64) -> Anchor fails { DiskFault } {
     validate_frame(frame, prior, store)?
     for s in frame.added {
@@ -508,19 +504,19 @@ priv fn seal_replay(
     if prior is .Some(a) && a.log_gen == 0 && frame.std_genesis is .Some(sg) {
         if !store.versions.contains(sg) { fail DiskFault.Corrupt }
     }
+    let exact = store_exact(target.image, frame.issued)
+    if frame.fence.exact != exact { fail DiskFault.Corrupt }
     let next_fence = if frame.head is .Default {
         store.writer = frame.writer
         store.scope = frame.fence.scope
         store.serial = frame.fence.generation.value
         store.issued = frame.issued
-        store_set_tip(mut store, target, frame.fence.head)
-        if store.fence() != frame.fence { fail DiskFault.Corrupt }
+        store.tip = target
+        store.tip_id = frame.fence.head
+        store.exact = exact
         frame.fence
     } else {
         let .Some(a) = prior else { fail DiskFault.Corrupt }
-        if frame.fence.exact != store_exact(target.image, frame.issued) {
-            fail DiskFault.Corrupt
-        }
         // Advance only the store-wide allocator watermark; keep Default's cursor and exact intact.
         store.issued = frame.issued
         a.fence
