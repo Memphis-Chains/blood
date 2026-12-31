@@ -1009,7 +1009,7 @@ priv fn vb_ty_no_inline_borrow(m: compiler.BirModule, abi: compiler.AbiMemo, ty:
         compiler.BirTypeNode.Array { elem, .. } => vb_ty_no_inline_borrow(m, abi, elem, depth + 1u32)
         compiler.BirTypeNode.Tuple { items } => for it in items { if !vb_ty_no_inline_borrow(m, abi, it, depth + 1u32) { break false } } else { true }
         compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(abi, def) {
-            Option.Some { value: si } => !(m.structs[si.to_u64()].repr is compiler.BirRepr.Union) && (for fd in m.structs[si.to_u64()].fields { if !vb_ty_no_inline_borrow(m, abi, fd.ty, depth + 1u32) { break false } } else { true })
+            Option.Some { value: si } => !(m.structs[si.to_u64()].repr is compiler.BirRepr.Union | compiler.BirRepr.Foreign) && (for fd in m.structs[si.to_u64()].fields { if !vb_ty_no_inline_borrow(m, abi, fd.ty, depth + 1u32) { break false } } else { true })
             Option.None => false
         }
         compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(abi, def) {
@@ -1063,7 +1063,7 @@ priv fn vb_ty_read_clean_in(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u3
         compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(abi, def) {
             Option.Some { value: si } => {
                 let sd = m.structs[si.to_u64()]
-                if sd.interior_mut || sd.linear || sd.repr is compiler.BirRepr.Union { 2u8 }
+                if sd.interior_mut || sd.linear || sd.repr is compiler.BirRepr.Union | compiler.BirRepr.Foreign { 2u8 }
                 else {
                     let acc = 1u8
                     for fd in sd.fields {

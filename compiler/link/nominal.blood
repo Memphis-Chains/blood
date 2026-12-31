@@ -148,7 +148,7 @@ priv fn nominal_push_into_module(nom: NominalLayout, def: u32, dm: Vec<Option<u3
     let tm: Vec<Option<u32>> = [.Some(t) for t in intern_types(types, dm, mut m.types, mut type_index)?]
     try {
         match nom {
-            NominalLayout.Struct { fields, field_ranges, repr, align, linear, interior_mut, copy } => m.structs.push(compiler.BirStructDef { def, fields: nominal_remap_fields(tm, fields)?, field_ranges: field_ranges.clone(), repr, align, linear, interior_mut, copy })
+            NominalLayout.Struct { fields, field_ranges, repr, align, linear, interior_mut, copy, foreign } => m.structs.push(compiler.BirStructDef { def, fields: nominal_remap_fields(tm, fields)?, field_ranges: field_ranges.clone(), repr, align, linear, interior_mut, copy, foreign: foreign.clone() })
             NominalLayout.Enum { variants, repr, align, linear, copy } => m.enums.push(compiler.BirEnumDef { def, variants: nominal_remap_variants(tm, variants)?, group: [], repr, align, linear, copy })
         }
     } catch { compiler.BodyGap {} => fail link_stop(LinkStop.BadIndex) }

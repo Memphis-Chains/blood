@@ -43,7 +43,7 @@ priv fn stage_nominals_index(all: Map<blood.link.LayoutId, blood.link.NominalLay
         let g_edges: Vec<blood.link.LayoutId> = []
         let d_edges: Vec<blood.link.LayoutId> = []
         match nom {
-            blood.link.NominalLayout.Struct { id: _, fields, field_ranges, types, defs: ds, repr, align, linear, interior_mut, copy } => {
+            blood.link.NominalLayout.Struct { id: _, fields, field_ranges, types, defs: ds, repr, align, linear, interior_mut, copy, foreign } => {
                 bytes.push(0u8)
                 bind.Pack.pack(fields, mut bytes.items)
                 bind.Pack.pack(field_ranges, mut bytes.items)
@@ -53,6 +53,7 @@ priv fn stage_nominals_index(all: Map<blood.link.LayoutId, blood.link.NominalLay
                 bind.Pack.pack(linear, mut bytes.items)
                 bind.Pack.pack(interior_mut, mut bytes.items)
                 bind.Pack.pack(copy, mut bytes.items)
+                bind.Pack.pack(foreign, mut bytes.items)
                 for d in ds { d_edges.push(d) }
             }
             blood.link.NominalLayout.Enum { id: _, variants, group: gs, types, defs: ds, repr, align, linear, copy } => {
