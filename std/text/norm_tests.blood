@@ -69,6 +69,20 @@ priv fn nfc(input: [u32]) -> Vec<u32> {
     out
 }
 
+priv fn str_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in std.text.chars(s) { out.push(c) }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_norm_zero_alloc() {
+    assert std.text.nfc("") == ""
+    assert std.text.nfd("") == ""
+    assert std.text.nfc("hello-world") == "hello-world"
+    assert std.text.nfd("hello-world") == "hello-world"
+}
+
 @budget(max_heap_allocs: 0)
 priv fn check_zero_alloc() {
     assert std.text.combining_class(ch(0x0041)) == 0
@@ -276,4 +290,155 @@ test "zero-alloc budget and derived Copy, Eq, Hash, Show" {
     assert std.Hash.hash(d1) == std.Hash.hash(d2)
     assert !std.text.show(d1).is_empty()
     assert std.text.show(d1) != std.text.show(d3)
+}
+
+test "std.text.nfc and nfd cover ASCII, singletons, exclusions, blocking, Hangul, and long mark runs" {
+    check_norm_zero_alloc()
+
+    // Empty and ASCII (short SSO and heap-sized) stay unchanged.
+    assert std.text.nfc("") == ""
+    assert std.text.nfd("") == ""
+    assert std.text.nfc("hello") == "hello"
+    assert std.text.nfd("hello") == "hello"
+    let long_ascii = "abcdefghijklmnopqrstuvwxyz0123456789"
+    assert std.text.nfc(long_ascii) == long_ascii
+    assert std.text.nfd(long_ascii) == long_ascii
+
+    // Precomposed <-> decomposed Latin and multi-step mappings.
+    assert std.text.nfd("é") == "e\u{0301}"
+    assert std.text.nfc("e\u{0301}") == "é"
+    assert std.text.nfc("é") == "é"
+    assert std.text.nfd("\u{1e1c}") == "E\u{0327}\u{0306}"
+    assert std.text.nfc("E\u{0327}\u{0306}") == "\u{1e1c}"
+    assert std.text.nfd("\u{1ea4}") == "A\u{0302}\u{0301}"
+    assert std.text.nfc("A\u{0302}\u{0301}") == "\u{1ea4}"
+    assert std.text.nfd("\u{0390}") == "\u{03b9}\u{0308}\u{0301}"
+    assert std.text.nfc("\u{03b9}\u{0308}\u{0301}") == "\u{0390}"
+    assert std.text.nfd("\u{1fa0}") == "\u{03c9}\u{0313}\u{0345}"
+    assert std.text.nfc("\u{03c9}\u{0345}\u{0313}") == "\u{1fa0}"
+
+    // Singletons, including non-BMP.
+    assert std.text.nfd("\u{212b}") == "A\u{030a}"
+    assert std.text.nfc("\u{212b}") == "\u{00c5}"
+    assert std.text.nfd("\u{2126}") == "\u{03a9}"
+    assert std.text.nfc("\u{2126}") == "\u{03a9}"
+    assert std.text.nfd("\u{037e}") == ";"
+    assert std.text.nfc("\u{037e}") == ";"
+    assert std.text.nfd("\u{2f800}") == "\u{4e3d}"
+    assert std.text.nfc("\u{2f800}") == "\u{4e3d}"
+
+    // Full_Composition_Exclusion and non-starter decompositions.
+    assert std.text.nfd("\u{0344}") == "\u{0308}\u{0301}"
+    assert std.text.nfc("\u{0344}") == "\u{0308}\u{0301}"
+    assert std.text.nfd("\u{0958}") == "\u{0915}\u{093c}"
+    assert std.text.nfc("\u{0958}") == "\u{0915}\u{093c}"
+    assert std.text.nfd("\u{1d15e}") == "\u{1d157}\u{1d165}"
+    assert std.text.nfc("\u{1d15e}") == "\u{1d157}\u{1d165}"
+    assert std.text.nfd("\u{fb1d}") == "\u{05d9}\u{05b4}"
+    assert std.text.nfc("\u{fb1d}") == "\u{05d9}\u{05b4}"
+    assert std.text.nfd("\u{fb1f}") == "\u{05f2}\u{05b7}"
+    assert std.text.nfc("\u{fb1f}") == "\u{05f2}\u{05b7}"
+    assert std.text.nfc("\u{fb1d}") != std.text.nfc("\u{fb1f}")
+
+    // Compatibility characters are untouched.
+    assert std.text.nfd("\u{fb01}") == "\u{fb01}"
+    assert std.text.nfc("\u{fb01}") == "\u{fb01}"
+    assert std.text.nfd("\u{00b2}") == "\u{00b2}"
+    assert std.text.nfc("\u{00b2}") == "\u{00b2}"
+    assert std.text.nfd("\u{ff21}") == "\u{ff21}"
+    assert std.text.nfc("\u{ff21}") == "\u{ff21}"
+
+    // Equal-CCC stability and blocking; lower CCC does not block higher.
+    assert std.text.nfd("a\u{0301}\u{0300}") == "a\u{0301}\u{0300}"
+    assert std.text.nfc("a\u{0301}\u{0300}") == "\u{00e1}\u{0300}"
+    assert std.text.nfd("a\u{0305}\u{0301}") == "a\u{0305}\u{0301}"
+    assert std.text.nfc("a\u{0305}\u{0301}") == "a\u{0305}\u{0301}"
+    assert std.text.nfd("\u{1e0a}\u{0323}") == "D\u{0323}\u{0307}"
+    assert std.text.nfc("\u{1e0a}\u{0323}") == "\u{1e0c}\u{0307}"
+    assert std.text.nfd("\u{0301}\u{0323}") == "\u{0323}\u{0301}"
+    assert std.text.nfc("\u{0301}\u{0323}") == "\u{0323}\u{0301}"
+
+    // Non-blocking composition across an unconsumed lower-CCC mark.
+    assert std.text.nfc("a\u{0327}\u{0301}") == "\u{00e1}\u{0327}"
+    assert std.text.nfd("a\u{0327}\u{0301}") == "a\u{0327}\u{0301}"
+    assert std.text.nfd(std.text.nfc("a\u{0327}\u{0301}")) == "a\u{0327}\u{0301}"
+    assert std.text.nfc(std.text.nfc("a\u{0327}\u{0301}")) == "\u{00e1}\u{0327}"
+
+    // Interior-run starter-triggered canonical ordering.
+    assert std.text.nfd("a\u{0301}\u{0300}\u{0323}b") == "a\u{0323}\u{0301}\u{0300}b"
+    assert std.text.nfc("a\u{0301}\u{0300}\u{0323}b") == "\u{1ea1}\u{0301}\u{0300}b"
+
+    // Hangul L+V, L+V+T, LV+T, blocking by an intervening mark, and boundaries.
+    assert std.text.nfc("\u{1100}\u{1161}") == "\u{ac00}"
+    assert std.text.nfc("\u{1100}\u{1161}\u{11a8}") == "\u{ac01}"
+    assert std.text.nfc("\u{ac00}\u{11a8}") == "\u{ac01}"
+    assert std.text.nfc("\u{ac00}\u{0301}\u{11a8}") == "\u{ac00}\u{0301}\u{11a8}"
+    assert std.text.nfd("\u{ac00}") == "\u{1100}\u{1161}"
+    assert std.text.nfd("\u{ac01}") == "\u{1100}\u{1161}\u{11a8}"
+    assert std.text.nfd("\u{d7a3}") == "\u{1112}\u{1175}\u{11c2}"
+    assert std.text.nfd("\u{d7a4}") == "\u{d7a4}"
+    assert std.text.nfc("\u{d7a4}") == "\u{d7a4}"
+
+    // 32 vs 33 marks: insertion-sort vs counting-sort boundary stays stable.
+    let in32 = "x"
+    let want32 = "x"
+    for _ in 0..16 { in32.push("\u{0301}\u{0323}") }
+    for _ in 0..16 { want32.push("\u{0323}") }
+    for _ in 0..16 { want32.push("\u{0301}") }
+    assert std.text.nfc(in32) == want32
+    assert std.text.nfd(in32) == want32
+    let in33 = in32.clone()
+    in33.push("\u{0301}")
+    let want33 = want32.clone()
+    want33.push("\u{0301}")
+    assert std.text.nfc(in33) == want33
+    assert std.text.nfd(in33) == want33
+
+    // 42 out-of-order marks hit the counting-sort path and preserve equal-CCC order.
+    let long_in = "x"
+    let long_want = "x"
+    for _ in 0..10 { long_in.push("\u{0301}\u{0323}\u{0300}\u{0324}") }
+    long_in.push("\u{0301}\u{0323}")
+    for _ in 0..10 { long_want.push("\u{0323}\u{0324}") }
+    long_want.push("\u{0323}")
+    for _ in 0..10 { long_want.push("\u{0301}\u{0300}") }
+    long_want.push("\u{0301}")
+    assert std.text.nfc(long_in) == long_want
+    assert std.text.nfd(long_in) == long_want
+
+    // Non-BMP scalars and mixed ASCII + Unicode.
+    assert std.text.nfc("😀") == "😀"
+    assert std.text.nfd("😀") == "😀"
+    assert std.text.nfd("Café 😀") == "Cafe\u{0301} 😀"
+    assert std.text.nfc("Cafe\u{0301} 😀") == "Café 😀"
+
+    // Parity with the scalar oracles plus idempotence and round-trips.
+    let cases: Vec<str> = [
+        "", "hello", "hello-world-longer-than-sso", "é", "e\u{0301}",
+        "E\u{0327}\u{0306}", "\u{1e1c}", "\u{1ea4}", "\u{0390}", "\u{1fa0}",
+        "\u{212b}", "\u{2126}", "\u{037e}", "\u{2f800}", "\u{0344}",
+        "\u{0958}", "\u{1d15e}", "\u{fb1d}", "\u{fb1f}",
+        "\u{fb01}", "\u{00b2}", "\u{ff21}",
+        "a\u{0301}\u{0300}", "a\u{0305}\u{0301}",
+        "a\u{0327}\u{0301}", "a\u{0301}\u{0300}\u{0323}b",
+        "\u{1e0a}\u{0323}", "\u{0301}\u{0323}",
+        "\u{1100}\u{1161}", "\u{1100}\u{1161}\u{11a8}", "\u{ac00}\u{11a8}",
+        "\u{ac00}\u{0301}\u{11a8}", "\u{ac00}", "\u{ac01}", "\u{d7a3}", "\u{d7a4}",
+        "😀", "Café 😀",
+    ]
+    for s in cases {
+        let got_nfd = std.text.nfd(s)
+        assert str_scalars(got_nfd) == nfd(str_scalars(s))
+        let got_nfc = std.text.nfc(s)
+        assert str_scalars(got_nfc) == nfc(str_scalars(s))
+        assert std.text.nfd(got_nfd) == got_nfd
+        assert std.text.nfc(got_nfc) == got_nfc
+        assert std.text.nfc(got_nfd) == got_nfc
+        assert std.text.nfd(got_nfc) == got_nfd
+    }
+
+    // IDNA still rejects leading marks, including CCC 0 marks, after the refactor.
+    let relaxed = std.url.IdnaOptions { verify_dns_length: false }
+    assert (try std.url.domain_to_unicode_with("\u{0301}a", relaxed)) is .Err(_)
+    assert (try std.url.domain_to_unicode_with("\u{0903}a", relaxed)) is .Err(_)
 }
