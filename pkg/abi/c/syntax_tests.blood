@@ -37,12 +37,18 @@ test "standard macro, C23 macro, GNU macro, and typedef tables match expected bo
     for m in ["NULL", "offsetof", "SIZE_MAX", "RSIZE_MAX", "INT64_C", "UINTMAX_C", "EOF", "TRUE", "FALSE", "errno", "stdin", "stdout", "stderr"] {
         assert is_std_macro(m)
     }
-    for m in ["unreachable", "SIZE_WIDTH", "INT32_WIDTH", "UINTMAX_WIDTH"] {
+    for m in ["unreachable", "SIZE_WIDTH", "INT32_WIDTH", "UINT64_WIDTH", "UINTMAX_WIDTH"] {
         assert is_c23_std_macro(m)
         assert is_reserved_ident(m)
         assert !is_std_macro(m)
     }
-    for m in ["linux", "unix", "WIN32", "MIPSEL", "TARGET_OS_MAC", "TARGET_OS_XR"] {
+    for m in [
+        "linux", "unix", "sun", "svr4", "SVR4", "vms", "VMS", "i386", "vax", "mips",
+        "MIPSEB", "MIPSEL", "powerpc", "PPC", "sparc", "mc68000", "m68k", "hppa",
+        "WIN32", "WIN64", "WINNT", "MSDOS", "AVR", "MSP430",
+        "TARGET_OS_MAC", "TARGET_OS_LINUX", "TARGET_OS_XR", "TARGET_OS_BRIDGE",
+        "TARGET_OS_ARROW", "TARGET_OS_FIRMWARE", "TARGET_OS_IOSMAC", "TARGET_OS_KERNELKIT",
+    ] {
         assert is_gnu_predefined_macro(m)
         assert is_reserved_ident(m)
         assert !is_std_macro(m)
@@ -51,8 +57,9 @@ test "standard macro, C23 macro, GNU macro, and typedef tables match expected bo
         assert is_std_typedef(t)
     }
     assert !is_std_typedef("ssize_t")
-    assert !is_gnu_predefined_macro("darwin")
-    assert !is_reserved_ident("darwin")
+    for ok in ["darwin", "linux_value", "unix_path", "arm", "alpha", "x86_64"] {
+        assert !is_gnu_predefined_macro(ok) && !is_reserved_ident(ok)
+    }
 }
 
 test "is_builtin_helper covers fixed prelude names and all 11 SIMD scalar tags" {
@@ -91,8 +98,14 @@ test "ident sanitizes punctuation, leading digits, reserved underscores, and C/C
     assert ident("___linux", "p9") == "b_linux"
     assert ident("_Upper", "p9") == "b_Upper"
     assert ident("_Float16", "p9") == "b_Float16"
-    assert ident("final", "p9") == "final"
-    assert ident("gain_db", "p9") == "gain_db"
+    assert ident("__linux", "p9") == "b_linux"
+    for kw in ["register", "or", "not", "xor_eq", "const_cast", "static_cast", "asm", "char16_t", "concept"] {
+        assert ident(kw, "p9") == "${kw}_"
+    }
+    for kw in ["_BitInt", "_Decimal32", "_Decimal64", "_Decimal128"] {
+        assert is_keyword(kw, .CAndCpp) && ident(kw, "p9") == "b${kw}"
+    }
+    for ctx in ["final", "override", "import", "module", "gain_db"] { assert ident(ctx, "p9") == ctx }
 }
 
 test "unique_ident avoids reserved names, caller predicate, and used set with indexed suffixes" {
@@ -155,6 +168,8 @@ test "include_guard and pick_guard sanitize paths, apply prefix, and avoid colli
     assert pick_guard("out/size.max", "#include <stdint.h>\n") == "SIZE_MAX_GUARD"
     assert pick_guard("out/size.width", "") == "SIZE_WIDTH_GUARD"
     assert pick_guard("out/win32", "") == "WIN32_GUARD"
+    assert pick_guard("out/mipsel", "") == "MIPSEL_GUARD"
+    assert pick_guard("a_b.h", "enum { A_B_H = 0 };\n") == "A_B_H_GUARD"
     assert pick_guard("blood_align", "") == "BLOOD_ALIGN_GUARD"
     assert pick_guard("blood_alignas", "") == "BLOOD_ALIGNAS_GUARD"
     assert pick_guard("ctrl.h", "typedef struct { uint32_t CTRL_H; } Regs;\n") == "CTRL_H_GUARD"

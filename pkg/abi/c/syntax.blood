@@ -372,7 +372,7 @@ pub fn collect_idents(body: str, mode: ScanMode) -> std.Set<str> {
 }
 
 /// Derive a valid, non-reserved uppercase C11 include guard macro from `header_path`'s basename.
-pub fn include_guard(header_path: str) -> str {
+priv fn include_guard(header_path: str) -> str {
     let start: u64 = 0
     for i in 0..header_path.len() {
         let b = header_path.byte(i)
@@ -406,7 +406,7 @@ pub fn include_guard(header_path: str) -> str {
 
 /// Pick an include guard derived from `header_path` that does not collide with any identifier token
 /// in `body` or any standard C, C23, GNU predefined, or built-in helper macro. When `prefix` is
-/// non-empty, it is sanitized via [[include_guard]] and prepended; callers should normalize any
+/// non-empty, it is sanitized to an uppercase C11 guard macro and prepended; callers should normalize any
 /// default prefix (such as `"blood"`) to `""` before calling.
 pub fn pick_guard(header_path: str, body: str, prefix: str = "") -> str {
     let base = include_guard(header_path)

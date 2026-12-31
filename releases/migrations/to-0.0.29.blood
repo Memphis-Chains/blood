@@ -100,7 +100,10 @@
 //   `abi.Wgsl`/`abi.Hlsl` bare enum variant names) and disambiguated via
 //   `abi.c.unique_ident` where `pkg/abi` renames colliding prototype
 //   parameters (which also sanitizes colliding reserved-underscore names such
-//   as `_Foo` to `b_Foo` instead of `_Foo_0`).
+//   as `_Foo` to `b_Foo` instead of `_Foo_0`). `--emit-header` now also
+//   uses `abi.c.is_keyword(..., .CAndCpp)`, rejecting `_Float16`, `_Float32`,
+//   `_Float64`, `_Float128`, `_Float32x`, `_Float64x`, and `_Pragma` as
+//   `@export` names.
 
 Migration {
     schema_version: 1
