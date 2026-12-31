@@ -118,6 +118,10 @@ test "Writer escapes quotes, backslashes, all C0 control bytes, and optional DEL
     let dw2: std.json.Writer = std.json.Writer.new()
     dw2.str_with("${del}é", opts)
     assert dw2.finish() == "\"\\u007f\\u00e9\""
+    let lopts: std.json.PutStrOptions = std.json.PutStrOptions { escape_line_separators: true, escape_controls_unicode: true }
+    let lw: std.json.Writer = std.json.Writer.new()
+    lw.str_with("a\t\u{2028}\u{2029}b", lopts)
+    assert lw.finish() == "\"a\\u0009\\u2028\\u2029b\""
 }
 
 test "Writer field helpers, field_opt, field_patch, and value encoding (small and large)" {

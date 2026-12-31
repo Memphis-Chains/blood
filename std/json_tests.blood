@@ -539,6 +539,72 @@ priv fn push_with_str(inp: str, opts: std.json.PutStrOptions) -> str fails { std
     out.to_str()?
 }
 
+priv fn push_ref_unit(mut out: std.bytes.Bytes, unit: u32) {
+    let u: u64 = unit.to_u64()
+    out.push_str("\\u")
+    out.push_byte(HEX_LO[(u >> 12) & 15])
+    out.push_byte(HEX_LO[(u >> 8) & 15])
+    out.push_byte(HEX_LO[(u >> 4) & 15])
+    out.push_byte(HEX_LO[u & 15])
+}
+
+priv fn push_options_ref(mut out: std.bytes.Bytes, bytes: [u8], opts: std.json.PutStrOptions) {
+    out.push_byte('"')
+    let n: u64 = bytes.len
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = bytes[i]
+        if opts.escape_non_ascii && c >= 128u8 {
+            let dec: std.text.Decoded = std.bytes.decode_utf8_at(bytes, i)
+                ?? std.text.Decoded { c: std.text.Char(0xfffdu32), len: 1u64 }
+            let cp: u32 = dec.c
+            if cp < 0x10000u32 {
+                push_ref_unit(mut out, cp)
+            } else {
+                let pair: u32 = cp - 0x10000u32
+                push_ref_unit(mut out, 0xd800u32 | (pair >> 10u32))
+                push_ref_unit(mut out, 0xdc00u32 | (pair & 0x3ffu32))
+            }
+            i += dec.len
+        } else if opts.escape_line_separators && c == 0xe2u8 && i + 3 <= n && bytes[i + 1] == 0x80 && (bytes[i + 2] | 1) == 0xa9 {
+            let unit: u32 = if bytes[i + 2] == 0xa8u8 { 0x2028u32 } else { 0x2029u32 }
+            push_ref_unit(mut out, unit)
+            i += 3
+        } else if opts.escape_controls_unicode && c < 32 {
+            push_ref_unit(mut out, c.to_u32())
+            i += 1
+        } else if c == 127 && opts.escape_del {
+            out.push_str("\\u007f")
+            i += 1
+        } else {
+            push_escaped_byte_ref(mut out, c)
+            i += 1
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn options_bytes(bytes: [u8], opts: std.json.PutStrOptions) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_bytes_with(mut out, bytes, opts)
+    out
+}
+
+priv fn assert_options_match(bytes: [u8], opts: std.json.PutStrOptions) needs { std.r#test.Asserts } {
+    let got = options_bytes(bytes, opts)
+    let want = std.bytes.Bytes.new()
+    push_options_ref(mut want, bytes, opts)
+    assert std.bytes.eq(got.view_of(), want.view_of())
+}
+
+priv fn assert_options_str(s: str, opts: std.json.PutStrOptions) needs { std.r#test.Asserts } fails { std.Malformed, std.json.Bad } {
+    let got = options_bytes(s, opts)
+    let want = std.bytes.Bytes.new()
+    push_options_ref(mut want, s, opts)
+    assert std.bytes.eq(got.view_of(), want.view_of())
+    assert std.json.decode<str>(got.to_str()?)? == s
+}
+
 priv fn assert_str_sig(s: [u8], form: StrForm, want_at: u64, want_cur: Option<u64>, tok: std.json.Token) needs { std.r#test.Asserts } {
     let .Err(r) = str_sig(s, form) else {
         assert false
@@ -936,6 +1002,120 @@ test "put_str, find_escape, push_str, and SpareWriter match RFC 8259 and saturat
         }
     }
     for s in ["", "abc", "1234567890", "1234567890\n", "a\u{000b}b", "\u{0000}\u{0008}\u{0009}\n\u{000c}\r\u{001f}\"\\\x7f", rep("x", 80), "${rep("a", 70)}\n\u{0001}\"\\${rep("b", 40)}"] { assert_spare_roundtrip(s) }
+}
+
+test "PutStrOptions escapes line separators and unicode controls across all flag and alignment combos" {
+    let flags: [bool; 2] = [false, true]
+    let sample: str = "a\n\t\u{0008}\u{000c}\r\u{0000}\u{001f}\"\\\x7f\u{00e9}€—\u{2027}\u{202a}\u{2028}\u{2029}😀"
+    for ed in flags {
+        for en in flags {
+            for el in flags {
+                for ec in flags {
+                    let opts: std.json.PutStrOptions = std.json.PutStrOptions {
+                        escape_del: ed,
+                        escape_non_ascii: en,
+                        escape_line_separators: el,
+                        escape_controls_unicode: ec,
+                    }
+                    assert_options_str(sample, opts)?
+                }
+            }
+        }
+    }
+    for s in [sample, rep("x", 40), "${rep("a", 70)}\n\u{2028}${rep("b", 40)}"] {
+        let with = options_bytes(s, std.json.PutStrOptions {})
+        let plain = std.bytes.Bytes.new()
+        std.json.push_str_bytes(mut plain, s)
+        assert std.bytes.eq(with.view_of(), plain.view_of())
+        assert_options_str(s, std.json.PutStrOptions {})?
+    }
+    let ctrl_raw = std.bytes.Bytes.new()
+    for b in 0u64..32u64 { ctrl_raw.push_byte(b.to_u8()) }
+    ctrl_raw.push_byte('"')
+    ctrl_raw.push_byte('\\')
+    ctrl_raw.push_byte(127u8)
+    ctrl_raw.push_str("é€—\u{2028}\u{2029}😀")
+    for ed in flags {
+        for en in flags {
+            for el in flags {
+                for ec in flags {
+                    let opts: std.json.PutStrOptions = std.json.PutStrOptions {
+                        escape_del: ed,
+                        escape_non_ascii: en,
+                        escape_line_separators: el,
+                        escape_controls_unicode: ec,
+                    }
+                    assert_options_match(ctrl_raw.view_of(), opts)
+                    let got = options_bytes(ctrl_raw.view_of(), opts)
+                    assert std.json.decode<str>(got.to_str()?)? == ctrl_raw.to_str()?
+                }
+            }
+        }
+    }
+    let cu = std.json.PutStrOptions { escape_controls_unicode: true }
+    for (b, want) in [
+        (8u64, "\"\\u0008\""), (9, "\"\\u0009\""), (10, "\"\\u000a\""),
+        (12, "\"\\u000c\""), (13, "\"\\u000d\""), (0, "\"\\u0000\""),
+        (31, "\"\\u001f\""), (34, "\"\\\"\""), (92, "\"\\\\\""), (127, "\"\x7f\""),
+    ] {
+        let chb = std.bytes.Bytes.new()
+        chb.push_byte(b.to_u8())
+        assert options_bytes(chb.view_of(), cu).to_str()? == want
+    }
+    let leads: [str; 4] = ["€", "—", "\u{2027}", "\u{202a}"]
+    let follows: [str; 6] = ["\"", "\\", "\n", "\x7f", "\u{2028}", "\u{2029}"]
+    let sep_opts: [std.json.PutStrOptions; 4] = [
+        std.json.PutStrOptions { escape_line_separators: true },
+        std.json.PutStrOptions { escape_line_separators: true, escape_del: true },
+        std.json.PutStrOptions { escape_line_separators: true, escape_controls_unicode: true },
+        std.json.PutStrOptions { escape_line_separators: true, escape_del: true, escape_controls_unicode: true },
+    ]
+    for pad in 0u64..=40u64 {
+        let p = rep("x", pad)
+        for lead in leads {
+            for follow in follows {
+                let s = "${p}${lead}${follow}"
+                for opts in sep_opts { assert_options_str(s, opts)? }
+            }
+        }
+    }
+    let extra_pads: [u64; 9] = [62, 63, 64, 127, 128, 129, 191, 255, 256]
+    for sep in ["\u{2028}", "\u{2029}"] {
+        for shape in 0u64..2u64 {
+            let tail: str = if shape == 0 { "" } else { rep("z", 32) }
+            for pad in 0u64..=41u64 {
+                let s = "${rep("x", pad)}${sep}${tail}"
+                for opts in sep_opts { assert_options_str(s, opts)? }
+            }
+            for pad in extra_pads {
+                let s = "${rep("x", pad)}${sep}${tail}"
+                for opts in sep_opts { assert_options_str(s, opts)? }
+            }
+        }
+    }
+    let trunc_opts: [std.json.PutStrOptions; 2] = [
+        std.json.PutStrOptions { escape_line_separators: true },
+        std.json.PutStrOptions { escape_line_separators: true, escape_del: true, escape_controls_unicode: true },
+    ]
+    for (pre, ntail) in [("", 1u64), ("", 2), ("abc", 2), (rep("x", 32), 1), (rep("x", 32), 2), (rep("x", 30), 2)] {
+        let raw = make_b(pre)
+        raw.push_byte(0xe2)
+        if ntail == 2 { raw.push_byte(0x80) }
+        for opts in trunc_opts { assert_options_match(raw.view_of(), opts) }
+    }
+    let cu_only = std.json.PutStrOptions { escape_controls_unicode: true }
+    let cu_in: str = "a\t\u{00e9}€😀\u{2028}\n"
+    assert options_bytes(cu_in, cu_only).to_str()? == "\"a\\u0009é€😀\u{2028}\\u000a\""
+    assert_options_str(cu_in, cu_only)?
+    for ed in flags {
+        for b in 0u64..256u64 {
+            let eb = std.bytes.Bytes.new()
+            let want = std.bytes.Bytes.new()
+            std.json.push_escape_byte_with(mut eb, b.to_u8(), ed)
+            if ed && b == 127u64 { want.push_str("\\u007f") } else { push_escaped_byte_ref(mut want, b.to_u8()) }
+            assert std.bytes.eq(eb.view_of(), want.view_of())
+        }
+    }
 }
 
 test "random strings match bytewise encoding and decode round-trip" (seed: u64) {
