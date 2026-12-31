@@ -1,0 +1,106 @@
+namespace bb
+
+test "strip_debug_vars clears debug_vars when debug_types is empty" {
+    let m = backend.ir.Module.new("strip_dbg")
+    let sig = m.add_sig(backend.ir.Sig.simple(.C, [], [.I64]))
+    let fid = m.declare_func("f", sig, .External, 0)
+    let f = backend.ir.Func.new("f", sig)
+    let b0 = f.add_block()
+    let k0 = f.iconst(b0, .I64, 0)
+    let _ = f.ret1(b0, k0)
+    f.debug_vars.push(backend.ir.DebugVar {
+        name: "x",
+        arg: 0,
+        file: 0,
+        line: 1,
+        ty: backend.ir.NONE,
+        slot: backend.ir.SlotId.none(),
+    })
+    m.define_func(fid, move f)
+    assert m.debug_types.is_empty()
+    backend.ir.verify_module(m)?
+
+    strip_debug_vars(mut m)
+
+    assert m.debug_types.is_empty()
+    backend.ir.verify_module(m)?
+    let .Some(fb) = m.funcs[fid.idx()].body else {
+        assert false
+        return
+    }
+    assert fb.debug_vars.is_empty()
+}
+
+test "driver.thinlto_policy reflects bb Config flags" {
+    let c_def = default_config()
+    let p_def = backend.driver.thinlto_policy(to_driver_options(c_def))
+    assert p_def == backend.opt.ThinLtoPolicy.for_level(.O2, false)
+    assert p_def.allow_custom_cc && p_def.allow_cold_cc
+
+    let c_wp = default_config()
+    c_wp.whole_program = true
+    let p_wp = backend.driver.thinlto_policy(to_driver_options(c_wp))
+    assert p_wp == backend.opt.ThinLtoPolicy.for_level(.O2, true)
+    assert p_wp.whole_program
+
+    let c_no_inl = default_config()
+    c_no_inl.disabled_passes = backend.opt.PassToggle.bit(.Inline)
+    let p_no_inl = backend.driver.thinlto_policy(to_driver_options(c_no_inl))
+    assert p_no_inl.max_insts == 0
+    assert p_no_inl.max_hint_insts == 0
+    assert p_no_inl.max_single_caller_insts == 0
+    assert p_no_inl.max_transitive_insts == 0
+    assert p_no_inl.max_shard_import_insts == 0
+    assert p_no_inl.max_depth == 0
+    assert p_no_inl.hot_scale_pct == 100
+
+    let c_tpde = default_config()
+    c_tpde.tpde = true
+    let p_tpde = backend.driver.thinlto_policy(to_driver_options(c_tpde))
+    assert !p_tpde.allow_custom_cc && !p_tpde.allow_cold_cc
+
+    let c_diff = default_config()
+    c_diff.diff_opt = true
+    let p_diff = backend.driver.thinlto_policy(to_driver_options(c_diff))
+    assert !p_diff.allow_custom_cc && !p_diff.allow_cold_cc
+}
+
+test "enrich_shard_bins_thinlto imports small callee across two .bbbin shards" {
+    let s0_src = r#"define hidden i64 @leaf(i64 %x) {
+entry:
+  %r = add i64 %x, 1
+  ret i64 %r
+}
+"#
+    let s1_src = r#"declare i64 @leaf(i64)
+
+define i64 @caller(i64 %x) {
+entry:
+  %r = call i64 @leaf(i64 %x)
+  ret i64 %r
+}
+"#
+    let c = default_config()
+    let m0 = backend.ll.import_module(s0_src, "s0")?
+    let m1 = backend.ll.import_module(s1_src, "s1")?
+    prepare_module_ok(mut m0, c.target)?
+    prepare_module_ok(mut m1, c.target)?
+    let bins = Vec.with_capacity<Vec<u8>>(2)
+    bins.push(backend.ir.encode_bin(m0)?)
+    bins.push(backend.ir.encode_bin(m1)?)
+
+    provide { std.sys.Stdio.Capture } {
+        let out = enrich_shard_bins_thinlto(move bins, c)?
+        assert out.len() == 2
+        let d0 = backend.ir.decode_bin(out[0].view_of())?
+        let d1 = backend.ir.decode_bin(out[1].view_of())?
+        backend.ir.verify_module(d0)?
+        backend.ir.verify_module(d1)?
+        if d1.find_func("leaf") is .Some(leaf_id) {
+            assert d1.funcs[leaf_id.idx()].linkage == .AvailableExternally
+            assert d1.funcs[leaf_id.idx()].body is .Some(_)
+        } else {
+            assert false
+        }
+    }
+}
