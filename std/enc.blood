@@ -19,7 +19,8 @@ pub enum std.enc.Base64Mode {
     /// Enforce the alphabet's RFC 4648 padding rules and require unused trailing bits to be zero.
     Strict,
     /// Stop at the first `=` without requiring padding, and ignore non-zero unused trailing bits.
-    /// Before it, whitespace and other characters outside the alphabet still fail `Malformed`.
+    /// Before it, characters outside the alphabet still fail `Malformed`, including whitespace
+    /// unless [[std.enc.Base64Decoder]] uses `Base64Whitespace.Skip`.
     Lenient,
 }
 
@@ -27,12 +28,13 @@ pub enum std.enc.Base64Mode {
 @derive(std.Eq, std.Show, Copy)
 pub enum std.enc.Base64Whitespace {
     /// Reject every byte outside the alphabet (and `=` where allowed) with `Malformed`. In
-    /// `Lenient` mode this applies before the first `=`; bytes after the lenient `=` stop are ignored.
+    /// `Lenient` mode this applies before the first `=`; bytes after that `=` are ignored until
+    /// `finish`.
     Reject,
     /// Skip ASCII whitespace per [[std.text.is_ascii_space]] (`0x09` HT, `0x0A` LF, `0x0C` FF,
     /// `0x0D` CR, `0x20` SP), including around and between `=` padding. `0x0B` VT is rejected. In
-    /// `Lenient` mode whitespace handling applies before the first `=`; bytes after the lenient
-    /// `=` stop are ignored.
+    /// `Lenient` mode this applies before the first `=`; bytes after that `=` are ignored until
+    /// `finish`.
     Skip,
 }
 

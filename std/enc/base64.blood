@@ -992,10 +992,25 @@ pub fn std.enc.base64_decode_vec(s: [u8], alphabet: std.enc.Base64) -> Vec<u8> f
 }
 
 @derive(Copy)
-priv enum B64Phase { Data, NeedSecondPad, Padded, Stopped }
+priv enum B64Phase { Data, NeedSecondPad, Padded, Stopped, Finished, Failed }
 
-/// Incremental RFC 4648 base64 decoder buffering at most three undecoded digits across chunks.
-/// Tracks absolute input byte offsets (including skipped whitespace) for `std.Malformed.at`.
+/// Incremental RFC 4648 base64 decoder with optional ASCII whitespace skipping and `Lenient` mode,
+/// buffering at most three undecoded digits across chunks.
+///
+/// Tracks absolute input byte offsets (including skipped whitespace and ignored post-`=` bytes in
+/// `Lenient` mode, saturating at `std.u64.MAX`) for `std.Malformed.at`. Under
+/// `Base64Whitespace.Reject`, accept/reject verdicts and, on success, decoded bytes match
+/// [[std.enc.base64_decode_with]]. On `Malformed`, `base64_decode_with` may retain a decoded
+/// prefix whereas `feed` truncates `out` back to its pre-call length (keeping bytes from earlier
+/// successful calls); `Malformed.at` can also differ in `Strict` mode because the one-shot
+/// decoders check total length and trailing `=` up front, whereas `Base64Decoder` validates bytes
+/// and commits padding as chunks arrive (for example `b"="` fails at `0`, `b"Zg==AAAA"` at `4`, and
+/// `b"AB==AAAA"` at `1`).
+///
+/// Errors and completion are terminal. Once `feed` or `finish` fails `Malformed { at }`, every
+/// later `feed` (including empty chunks) and `finish` repeats that same `Malformed { at }` without
+/// modifying `out`. Once `finish` succeeds, later `finish` and empty `feed` calls return `0`, and
+/// any non-empty `feed` fails `Malformed` at the finished stream offset and latches the failure.
 @derive(Copy)
 pub struct std.enc.Base64Decoder {
     priv pending_at: [u64; 3],
@@ -1007,45 +1022,54 @@ pub struct std.enc.Base64Decoder {
     priv options: std.enc.Base64Options,
 }
 
-/// Appends `count` decoded bytes at `at` in `out`, growing only when the write exceeds its length.
+/// Latches `d` into its terminal failed state at `at` and returns the matching `Malformed` error.
 @inline
-priv fn b64_emit(mut out: Vec<u8>, at: u64, b0: u8, b1: u8, b2: u8, count: u64) {
-    let end: u64 = at + count
-    if end > out.items.len() { grow_u8(mut out.items, at, end) }
-    let dst: [u8] = out.items.slice_u8_mut(at, end)
-    dst[0] = b0
-    if count > 1u64 { dst[1] = b1 }
-    if count > 2u64 { dst[2] = b2 }
-    out.truncate(end)
+priv fn std.enc.Base64Decoder.fail_at(mut d: std.enc.Base64Decoder, at: u64) -> std.Malformed {
+    d.phase = .Failed
+    d.offset = at
+    d.pending_len = 0
+    std.Malformed { at }
 }
 
-/// Decodes `full` (a multiple of four) base64 digits from `chunk[at..]` in bulk, returning
-/// `(bytes_written, bad_offset)` where `bad_offset` is the absolute stream offset of the first
-/// invalid byte, or `std.u64.MAX` on success.
+/// Decodes `d.pending[0..d.pending_len]` (`2` or `3` pre-validated alphabet digits) onto `out`
+/// via [[dec_b64_rem]], clearing `d.pending_len` and returning bytes appended (`1` or `2`). On
+/// non-zero unused trailing bits in `Strict` mode, latches failure at the offending digit's
+/// absolute offset without modifying `out`.
 @inline
-priv fn b64_feed_bulk(
-    chunk: [u8],
-    at: u64,
-    full: u64,
-    flags: u8,
-    base_off: u64,
-    old_len: u64,
-    written: u64,
+priv fn std.enc.Base64Decoder.flush_pending(
+    mut d: std.enc.Base64Decoder,
     mut out: Vec<u8>,
-) -> (u64, u64) {
-    let dst_at: u64 = old_len + written
-    let wmax: u64 = (full >> 2) * 3u64
-    if dst_at + wmax > out.items.len() { grow_u8(mut out.items, dst_at, dst_at + wmax) }
-    let (bad_at, w) = {
-        let dst: [u8] = out.items.slice_u8_mut(dst_at, dst_at + wmax)
-        base64_decode_raw(chunk[at..at + full], full, flags, mut dst)
+) -> u64 fails { std.Malformed } {
+    let rem: u64 = d.pending_len.to_u64()
+    let base: u64 = if base64_is_standard(d.options.alphabet) { 0 } else { 256 }
+    let strict: bool = d.options.mode is .Strict
+    let tmp: [u8; 2] = [0; 2]
+    let (bad, wrote) = dec_b64_rem(d.pending, 0, rem, base, strict, 0, mut tmp)
+    if bad != std.u64.MAX {
+        fail d.fail_at(d.pending_at[bad])
     }
-    let total: u64 = written + w
-    out.truncate(old_len + total)
-    if bad_at != std.u64.MAX {
-        return (total, base_off + at + bad_at)
+    out.push_bytes(tmp[0..wrote])
+    d.pending_len = 0
+    wrote
+}
+
+/// Decodes `src` (a positive multiple of four bytes containing no `=`) onto `out`, returning
+/// `(appended, bad_offset)` where `appended` is the count added by this call and `bad_offset` is
+/// the first invalid byte index within `src`, or `.None` on success.
+@inline
+priv fn b64_feed_bulk(src: [u8], flags: u8, mut out: Vec<u8>) -> (u64, Option<u64>) {
+    let full: u64 = src.len()
+    let dst_at: u64 = out.len()
+    let wmax: u64 = (full >> 2) * 3
+    let end: u64 = dst_at + wmax
+    grow_u8(mut out.items, dst_at, end)
+    let (bad_at, wrote) = {
+        let dst: [u8] = out.items.slice_u8_mut(dst_at, end)
+        base64_decode_raw(src, full, flags, mut dst)
     }
-    (total, std.u64.MAX)
+    out.truncate(dst_at + wrote)
+    let bad: Option<u64> = if bad_at == std.u64.MAX { .None } else { .Some(bad_at) }
+    (wrote, bad)
 }
 
 /// Creates an incremental base64 decoder configured by `options`.
@@ -1054,210 +1078,172 @@ pub fn std.enc.Base64Decoder.new(
     options: std.enc.Base64Options = std.enc.Base64Options {},
 ) -> std.enc.Base64Decoder {
     std.enc.Base64Decoder {
-        pending_at: [0u64; 3],
-        offset: 0u64,
-        pad_at: 0u64,
-        pending: [0u8; 3],
-        pending_len: 0u8,
-        phase: B64Phase.Data,
-        options: options,
+        pending_at: [0; 3],
+        offset: 0,
+        pad_at: 0,
+        pending: [0; 3],
+        pending_len: 0,
+        phase: .Data,
+        options,
     }
 }
 
-/// Appends all complete 4-digit base64 quanta from `chunk` (combined with any buffered tail) to
-/// `out`, returning bytes appended. On `Malformed`, `at` is the absolute byte offset of the
-/// offending input byte in the stream (or the misplaced `=` when padding is followed by a
-/// non-`=` byte) and `out` may contain a decoded prefix.
+/// Appends every decoded byte completed by `chunk` (combined with any buffered tail) to `out`,
+/// returning bytes appended by this call. This includes full 4-digit quanta, padding-completed
+/// 1- or 2-byte final quanta in `Strict` mode, and any 1- or 2-byte partial quantum ended by the
+/// first `=` in `Lenient` mode (after which remaining bytes in `chunk` and later `feed` calls
+/// before `finish` are ignored).
+///
+/// On `Malformed`, `at` is the absolute stream offset of the offending byte (the finished stream
+/// offset for non-empty input after `finish`), the digit with non-zero unused trailing bits, the
+/// first `=` when a single `=` after two digits is followed by a non-`=` byte, or the previously
+/// latched offset if already failed. `out` is truncated back to its length before this call (bytes
+/// from earlier successful calls remain; capacity may have grown), and the decoder latches the
+/// failure.
 pub fn std.enc.Base64Decoder.feed(
     mut d: std.enc.Base64Decoder,
     chunk: [u8],
     mut out: Vec<u8>,
 ) -> u64 fails { std.Malformed } {
+    if d.phase is .Failed { fail std.Malformed { at: d.offset } }
     let n: u64 = chunk.len()
-    if n == 0u64 { return 0u64 }
-    if d.phase is B64Phase.Stopped {
-        d.offset += n
-        return 0u64
+    if n == 0 { return 0 }
+    if d.phase is .Finished { fail d.fail_at(d.offset) }
+    if d.phase is .Stopped {
+        d.offset = d.offset.saturating_add(n)
+        return 0
     }
     let base_off: u64 = d.offset
     let old_len: u64 = out.len()
+    errdefer out.truncate(old_len)
     let is_std: bool = base64_is_standard(d.options.alphabet)
-    let base: u64 = if is_std { 0u64 } else { 256u64 }
-    let strict: bool = d.options.mode is std.enc.Base64Mode.Strict
-    let skip: bool = d.options.whitespace is std.enc.Base64Whitespace.Skip
+    let base: u64 = if is_std { 0 } else { 256 }
+    let strict: bool = d.options.mode is .Strict
+    let skip: bool = d.options.whitespace is .Skip
     let pads: bool = base64_pads(d.options.alphabet)
     let flags: u8 = b64_flags(strict, is_std)
-    let written: u64 = 0u64
-    let i: u64 = 0u64
+    let written: u64 = 0
+    let i: u64 = 0
     while i < n {
-        if d.phase is B64Phase.NeedSecondPad {
-            let b: u8 = chunk[i]
-            if skip && std.text.is_ascii_space(b) { i += 1; continue }
-            if b == '=' {
-                let v1: u8 = B64_VALUES[base + d.pending[1].to_u64()]
-                if (v1 & 15u8) != 0u8 {
-                    d.offset = d.pending_at[1]
-                    fail std.Malformed { at: d.pending_at[1] }
-                }
-                let v0: u8 = B64_VALUES[base + d.pending[0].to_u64()]
-                b64_emit(mut out, old_len + written, (v0 << 2) | (v1 >> 4), 0u8, 0u8, 1u64)
-                written += 1u64
-                d.pending_len = 0u8
-                d.phase = B64Phase.Padded
-                i += 1
-                continue
-            }
-            d.offset = d.pad_at
-            fail std.Malformed { at: d.pad_at }
-        }
-        if d.phase is B64Phase.Padded {
-            let b: u8 = chunk[i]
-            if skip && std.text.is_ascii_space(b) { i += 1; continue }
-            d.offset = base_off + i
-            fail std.Malformed { at: base_off + i }
-        }
-        if d.pending_len == 0u8 {
-            if !skip {
-                let eq: u64 = std.bytes.find_byte(chunk, i, n, '=')
-                let full: u64 = (eq - i) & ~3u64
-                if full >= 4u64 {
-                    let (w, bad) = b64_feed_bulk(chunk, i, full, flags, base_off, old_len, written, mut out)
-                    written = w
-                    if bad != std.u64.MAX {
-                        d.offset = bad
-                        fail std.Malformed { at: bad }
-                    }
-                    i += full
-                    continue
-                }
-            } else {
-                let j: u64 = i
-                while j < n {
-                    let bj: u8 = chunk[j]
-                    if bj == '=' || std.text.is_ascii_space(bj) { break }
-                    j += 1
-                }
-                let full: u64 = (j - i) & ~3u64
-                if full >= 4u64 {
-                    let (w, bad) = b64_feed_bulk(chunk, i, full, flags, base_off, old_len, written, mut out)
-                    written = w
-                    if bad != std.u64.MAX {
-                        d.offset = bad
-                        fail std.Malformed { at: bad }
-                    }
-                    i += full
-                    continue
-                }
-            }
-        }
         let b: u8 = chunk[i]
-        let pos: u64 = base_off + i
-        if skip && std.text.is_ascii_space(b) { i += 1; continue }
+        if skip && std.text.is_ascii_space(b) {
+            i += 1
+            continue
+        }
+        if d.phase is .NeedSecondPad {
+            if b != '=' {
+                fail d.fail_at(d.pad_at)
+            }
+            written += d.flush_pending(mut out)?
+            d.phase = .Padded
+            i += 1
+            continue
+        }
+        if d.phase is .Padded {
+            fail d.fail_at(base_off.saturating_add(i))
+        }
         if b == '=' {
+            let pos: u64 = base_off.saturating_add(i)
             if !strict {
-                let p: u64 = d.pending_len.to_u64()
-                if p == 1u64 {
-                    d.offset = pos
-                    fail std.Malformed { at: pos }
+                if d.pending_len == 1 {
+                    fail d.fail_at(pos)
                 }
-                if p == 2u64 {
-                    let a0: u8 = B64_VALUES[base + d.pending[0].to_u64()]
-                    let a1: u8 = B64_VALUES[base + d.pending[1].to_u64()]
-                    b64_emit(mut out, old_len + written, (a0 << 2) | (a1 >> 4), 0u8, 0u8, 1u64)
-                    written += 1u64
-                } else if p == 3u64 {
-                    let a0: u8 = B64_VALUES[base + d.pending[0].to_u64()]
-                    let a1: u8 = B64_VALUES[base + d.pending[1].to_u64()]
-                    let a2: u8 = B64_VALUES[base + d.pending[2].to_u64()]
-                    b64_emit(mut out, old_len + written, (a0 << 2) | (a1 >> 4), (a1 << 4) | (a2 >> 2), 0u8, 2u64)
-                    written += 2u64
+                if d.pending_len >= 2 {
+                    written += d.flush_pending(mut out)?
                 }
-                d.pending_len = 0u8
-                d.phase = B64Phase.Stopped
-                d.offset = base_off + n
+                d.phase = .Stopped
+                d.offset = base_off.saturating_add(n)
                 return written
             }
-            if !pads || d.pending_len < 2u8 {
-                d.offset = pos
-                fail std.Malformed { at: pos }
+            if !pads || d.pending_len < 2 {
+                fail d.fail_at(pos)
             }
-            if d.pending_len == 2u8 {
+            if d.pending_len == 2 {
                 d.pad_at = pos
-                d.phase = B64Phase.NeedSecondPad
+                d.phase = .NeedSecondPad
                 i += 1
                 continue
             }
-            let val: u8 = B64_VALUES[base + d.pending[2].to_u64()]
-            if (val & 3u8) != 0u8 {
-                d.offset = d.pending_at[2]
-                fail std.Malformed { at: d.pending_at[2] }
-            }
-            let a0: u8 = B64_VALUES[base + d.pending[0].to_u64()]
-            let a1: u8 = B64_VALUES[base + d.pending[1].to_u64()]
-            b64_emit(mut out, old_len + written, (a0 << 2) | (a1 >> 4), (a1 << 4) | (val >> 2), 0u8, 2u64)
-            written += 2u64
-            d.pending_len = 0u8
-            d.phase = B64Phase.Padded
+            written += d.flush_pending(mut out)?
+            d.phase = .Padded
             i += 1
             continue
         }
         let v: u8 = B64_VALUES[base + b.to_u64()]
-        if v > 63u8 {
-            d.offset = pos
-            fail std.Malformed { at: pos }
+        if v > 63 {
+            fail d.fail_at(base_off.saturating_add(i))
+        }
+        if d.pending_len == 0 && n - i >= 4 {
+            let stop: u64 = if !skip {
+                std.bytes.find_byte(chunk, i, n, '=')
+            } else {
+                let (lo, hi) = if is_std {
+                    (B64_DEC_LO_STD16, B64_DEC_HI_STD16)
+                } else {
+                    (B64_DEC_LO_URL16, B64_DEC_HI_URL16)
+                }
+                std.bytes.find_stop_nibble(chunk, i, n, lo, hi)
+            }
+            let full: u64 = ((stop - i) >> 2) << 2
+            if full >= 4 {
+                let (wrote, bad) = b64_feed_bulk(chunk[i..i + full], flags, mut out)
+                if bad is .Some(rel) {
+                    fail d.fail_at(base_off.saturating_add(i + rel))
+                }
+                written += wrote
+                i += full
+                continue
+            }
         }
         let pl: u64 = d.pending_len.to_u64()
-        if pl == 3u64 {
+        if pl == 3 {
             let a0: u8 = B64_VALUES[base + d.pending[0].to_u64()]
             let a1: u8 = B64_VALUES[base + d.pending[1].to_u64()]
             let a2: u8 = B64_VALUES[base + d.pending[2].to_u64()]
-            b64_emit(mut out, old_len + written, (a0 << 2) | (a1 >> 4), (a1 << 4) | (a2 >> 2), (a2 << 6) | v, 3u64)
-            written += 3u64
-            d.pending_len = 0u8
+            let out3: [u8; 3] = [(a0 << 2) | (a1 >> 4), (a1 << 4) | (a2 >> 2), (a2 << 6) | v]
+            out.push_bytes(out3)
+            written += 3
+            d.pending_len = 0
         } else {
             d.pending[pl] = b
-            d.pending_at[pl] = pos
-            d.pending_len = (pl + 1u64).to_u8()
+            d.pending_at[pl] = base_off.saturating_add(i)
+            d.pending_len = (pl + 1).to_u8()
         }
         i += 1
     }
-    d.offset = base_off + n
+    d.offset = base_off.saturating_add(n)
     written
 }
 
-/// Flushes and validates any trailing partial quantum or padding into `out`, returning bytes
-/// appended. Fails `Malformed` at the offending non-zero tail-bit digit's absolute offset, or at
-/// the total stream length when a required digit or `=` is missing.
+/// Flushes and validates any trailing partial quantum or incomplete padding into `out`, returning
+/// bytes appended (`0`, `1`, or `2`) and sealing the decoder.
+///
+/// Fails `Malformed` (leaving `out` unchanged and latching the failure) at the offending non-zero
+/// trailing-bit digit's absolute offset, or at the total stream length when a required digit or
+/// `=` is missing. Calling `finish` again after success returns `0`.
 pub fn std.enc.Base64Decoder.finish(
     mut d: std.enc.Base64Decoder,
     mut out: Vec<u8>,
 ) -> u64 fails { std.Malformed } {
-    if d.phase is B64Phase.NeedSecondPad { fail std.Malformed { at: d.offset } }
-    if d.phase is B64Phase.Padded || d.phase is B64Phase.Stopped { return 0u64 }
-    let p: u64 = d.pending_len.to_u64()
-    if p == 0u64 { return 0u64 }
-    if p == 1u64 { fail std.Malformed { at: d.offset } }
-    let strict: bool = d.options.mode is std.enc.Base64Mode.Strict
-    if strict && base64_pads(d.options.alphabet) { fail std.Malformed { at: d.offset } }
-    let is_std: bool = base64_is_standard(d.options.alphabet)
-    let base: u64 = if is_std { 0u64 } else { 256u64 }
-    let old_len: u64 = out.len()
-    if p == 2u64 {
-        let v0: u8 = B64_VALUES[base + d.pending[0].to_u64()]
-        let v1: u8 = B64_VALUES[base + d.pending[1].to_u64()]
-        if strict && (v1 & 15u8) != 0u8 { fail std.Malformed { at: d.pending_at[1] } }
-        b64_emit(mut out, old_len, (v0 << 2) | (v1 >> 4), 0u8, 0u8, 1u64)
-        d.pending_len = 0u8
-        d.phase = B64Phase.Padded
-        return 1u64
+    match d.phase {
+        .Failed => fail std.Malformed { at: d.offset },
+        .Finished => return 0,
+        .Padded | .Stopped => {
+            d.phase = .Finished
+            return 0
+        },
+        .NeedSecondPad => fail d.fail_at(d.offset),
+        .Data => {},
     }
-    let v0: u8 = B64_VALUES[base + d.pending[0].to_u64()]
-    let v1: u8 = B64_VALUES[base + d.pending[1].to_u64()]
-    let v2: u8 = B64_VALUES[base + d.pending[2].to_u64()]
-    if strict && (v2 & 3u8) != 0u8 { fail std.Malformed { at: d.pending_at[2] } }
-    b64_emit(mut out, old_len, (v0 << 2) | (v1 >> 4), (v1 << 4) | (v2 >> 2), 0u8, 2u64)
-    d.pending_len = 0u8
-    d.phase = B64Phase.Padded
-    2u64
+    let p: u8 = d.pending_len
+    if p == 0 {
+        d.phase = .Finished
+        return 0
+    }
+    if p == 1 || (d.options.mode is .Strict && base64_pads(d.options.alphabet)) {
+        fail d.fail_at(d.offset)
+    }
+    let wrote: u64 = d.flush_pending(mut out)?
+    d.phase = .Finished
+    wrote
 }
-
