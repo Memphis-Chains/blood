@@ -63,6 +63,15 @@ priv fn url_decode_form_part_at(
     out
 }
 
+/// Decodes the valid-UTF-8 form-encoded slice `bs[start..end]` lossily (first `%` or `+` at slice
+/// offset `hit`), keeping stray `%` escapes verbatim and replacing ill-formed UTF-8 with `U+FFFD`.
+@inline
+priv fn url_decode_form_part_lossy_at(bs: [u8], start: u64, end: u64, hit: u64) -> str {
+    let out = ""
+    percent_decode_lossy_escaped(bs[start..end], hit, .Space, mut out)
+    out
+}
+
 /// Validates percent-escapes and decoded UTF-8 in `bs[start..end]` (first `%` at slice offset
 /// `hit`), reporting `Malformed.at` relative to `bs`.
 @inline
@@ -77,17 +86,21 @@ priv fn url_validate_form_part_at(
     }
 }
 
-/// Offsets of one `&`-delimited query field plus the first `%`/`+` hit in its key and value.
+/// Byte offsets of one non-empty `&`-delimited query field (`eq == amp` when `=` is absent).
+/// `khit` is the first `%`/`+` offset relative to `start` (`eq - start` when clean). `vhit` is
+/// `.Some(offset)` relative to `eq + 1` (`amp - (eq + 1)` when clean) when already computed from a
+/// SIMD mask, or `.None` when the value is empty or its scan is deferred until after key decoding.
 @derive(Copy)
 priv struct UrlParamSpan {
     priv start: u64,
     priv eq: u64,
     priv amp: u64,
     priv khit: u64,
-    priv vhit: u64,
+    priv vhit: Option<u64>,
 }
 
-/// Builds the span of a field of length `span` (`1..=31`) from the SIMD `=` and `%`/`+` masks.
+/// Builds the span of a field of length `span` (`1..=31`, or `1..=15` for 16-lane loads) from the
+/// SIMD `=` and `%`/`+` masks.
 @inline(always)
 @overflow(wrap)
 priv fn url_param_span_masks(start: u64, span: u64, me_all: u32, mx_all: u32) -> UrlParamSpan {
@@ -98,15 +111,19 @@ priv fn url_param_span_masks(start: u64, span: u64, me_all: u32, mx_all: u32) ->
     let klen: u64 = if me != 0u32 { me.trailing_zeros().to_u64() } else { span }
     let eq: u64 = start + klen
     let kmx: u32 = if klen == 0u64 { 0u32 } else { mx & ((1u32 << klen.to_u32()) - 1u32) }
-    let khit: u64 = if kmx == 0u32 { klen } else { kmx.trailing_zeros().to_u64() }
-    let vhit: u64 = if eq + 1u64 < amp {
+    let khit: u64 = if kmx == 0 { klen } else { kmx.trailing_zeros().to_u64() }
+    let vhit: Option<u64> = if eq + 1 < amp {
         let vmx: u32 = mx >> (klen + 1u64).to_u32()
-        if vmx == 0u32 { amp - (eq + 1u64) } else { vmx.trailing_zeros().to_u64() }
-    } else { 0u64 }
+        .Some(if vmx == 0 { amp - (eq + 1) } else { vmx.trailing_zeros().to_u64() })
+    } else {
+        .None
+    }
     UrlParamSpan { start, eq, amp, khit, vhit }
 }
 
-/// The next non-empty `&`-delimited field of `bs` at or after `at`, advancing `at` past it.
+/// The next non-empty `&`-delimited field of `bs` at or after `at`, advancing `at` past its `&`
+/// (or to `bs.len() + 1` at the final field). Returns `.None` once `at >= bs.len()`, bumping
+/// `at == bs.len()` to `bs.len() + 1` and leaving larger cursors unchanged.
 @inline
 @overflow(wrap)
 priv fn url_next_param_span(bs: [u8], mut at: u64) -> Option<UrlParamSpan> {
@@ -126,7 +143,9 @@ priv fn url_next_param_span(bs: [u8], mut at: u64) -> Option<UrlParamSpan> {
                 let span: u64 = ma.trailing_zeros().to_u64()
                 at = start + span + 1u64
                 if span == 0u64 { continue }
-                return .Some(url_param_span_masks(start, span, (v == '=').bitmask(), ((v == '%') | (v == '+')).bitmask()))
+                let me = (v == '=').bitmask()
+                let mx = ((v == '%') | (v == '+')).bitmask()
+                return .Some(url_param_span_masks(start, span, me, mx))
             }
             scan_from = start + 32u64
         } else if rem >= 16u64 {
@@ -136,7 +155,9 @@ priv fn url_next_param_span(bs: [u8], mut at: u64) -> Option<UrlParamSpan> {
                 let span: u64 = ma.trailing_zeros().to_u64()
                 at = start + span + 1u64
                 if span == 0u64 { continue }
-                return .Some(url_param_span_masks(start, span, (v == '=').bitmask(), ((v == '%') | (v == '+')).bitmask()))
+                let me = (v == '=').bitmask()
+                let mx = ((v == '%') | (v == '+')).bitmask()
+                return .Some(url_param_span_masks(start, span, me, mx))
             }
             scan_from = start + 16u64
         }
@@ -146,12 +167,61 @@ priv fn url_next_param_span(bs: [u8], mut at: u64) -> Option<UrlParamSpan> {
         let eq: u64 = url_find1(bs, start, amp, '=')
         let ksub: [u8] = bs[start..eq]
         let khit: u64 = url_find2(ksub, 0u64, ksub.len, '%', '+')
-        let vhit: u64 = if eq + 1u64 < amp {
-            let vsub: [u8] = bs[eq + 1u64..amp]
-            url_find2(vsub, 0u64, vsub.len, '%', '+')
-        } else { 0u64 }
-        return .Some(UrlParamSpan { start, eq, amp, khit, vhit })
+        return .Some(UrlParamSpan { start, eq, amp, khit, vhit: .None })
     }
+}
+
+/// Returns `(value_start, first_hit)` for a non-empty value in `sp`, running the deferred scalar
+/// `%`/`+` scan only after the caller finishes decoding the key.
+@inline(always)
+@overflow(wrap)
+priv fn url_param_value_span(bs: [u8], sp: UrlParamSpan) -> Option<(u64, u64)> {
+    if sp.eq + 1 >= sp.amp { return .None }
+    let vs = sp.eq + 1
+    let vhit = if sp.vhit is .Some(h) {
+        h
+    } else {
+        let vsub = bs[vs..sp.amp]
+        url_find2(vsub, 0, vsub.len(), '%', '+')
+    }
+    .Some((vs, vhit))
+}
+
+/// Copies a clean form part `bs[start..end]` or strictly decodes it starting at `hit`.
+@inline(always)
+@overflow(wrap)
+priv fn url_form_part(bs: [u8], start: u64, end: u64, hit: u64) -> str fails { std.Malformed } {
+    if hit == end - start {
+        url_part(bs, start, end)
+    } else {
+        url_decode_form_part_at(bs, start, end, hit)?
+    }
+}
+
+/// Copies a clean form part `bs[start..end]` or lossily decodes it starting at `hit`.
+@inline(always)
+@overflow(wrap)
+priv fn url_form_part_lossy(bs: [u8], start: u64, end: u64, hit: u64) -> str {
+    if hit == end - start {
+        url_part(bs, start, end)
+    } else {
+        url_decode_form_part_lossy_at(bs, start, end, hit)
+    }
+}
+
+/// Lossy counterpart to [[std.url.next_param]] for a valid-UTF-8 `bs` whose `at` (when
+/// `< bs.len()`) lies on a UTF-8 character boundary.
+@inline
+@overflow(wrap)
+priv fn url_next_param_lossy(bs: [u8], mut at: u64) -> Option<std.url.Param> {
+    let .Some(sp) = url_next_param_span(bs, mut at) else { return .None }
+    let key = url_form_part_lossy(bs, sp.start, sp.eq, sp.khit)
+    let value = if url_param_value_span(bs, sp) is .Some((vs, vhit)) {
+        url_form_part_lossy(bs, vs, sp.amp, vhit)
+    } else {
+        ""
+    }
+    .Some(std.url.Param { key, value })
 }
 
 /// The next `key=value` field of `query` (the text after a `?` or a form body's bytes), its key
@@ -162,21 +232,18 @@ priv fn url_next_param_span(bs: [u8], mut at: u64) -> Option<UrlParamSpan> {
 @overflow(wrap)
 pub fn std.url.next_param(query: str, mut at: u64) -> std.url.Param fails { NotFound, std.Malformed } {
     let bs: [u8] = query
-    let n: u64 = bs.len
+    let n: u64 = bs.len()
     if at < n {
         // `view str` selects a zero-copy boundary check (later steps only advance past ASCII '&').
         let _: view str = query[at..]
     }
     let .Some(sp) = url_next_param_span(bs, mut at) else { fail NotFound {} }
-    let key: str = if sp.khit == sp.eq - sp.start { url_part(bs, sp.start, sp.eq) } else {
-        url_decode_form_part_at(bs, sp.start, sp.eq, sp.khit)?
+    let key = url_form_part(bs, sp.start, sp.eq, sp.khit)?
+    let value = if url_param_value_span(bs, sp) is .Some((vs, vhit)) {
+        url_form_part(bs, vs, sp.amp, vhit)?
+    } else {
+        ""
     }
-    let value: str = if sp.eq + 1u64 < sp.amp {
-        let vs: u64 = sp.eq + 1u64
-        if sp.vhit == sp.amp - vs { url_part(bs, vs, sp.amp) } else {
-            url_decode_form_part_at(bs, vs, sp.amp, sp.vhit)?
-        }
-    } else { "" }
     std.url.Param { key, value }
 }
 
