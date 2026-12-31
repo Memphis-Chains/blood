@@ -53,8 +53,8 @@ priv fn check_c_decl_ident(name: str, what: str, field: str) fails { std.meta.Re
     refuse_c_prelude_name(name, what, field)?
 }
 
-/// Return renamed copies (`"b_0"`, `"b_1"`, ..., matching `cdylib_c_ident` in
-/// `compiler/emit/cdylib_header/syntax.blood`) when `fields` is a contiguous positional tuple
+/// Return renamed copies (`"b_0"`, `"b_1"`, ..., matching `abi.c.ident`) when `fields` is a
+/// contiguous positional tuple
 /// variant (`"0"`, `"1"`, ...), or `.None` so braced and malformed lists pass straight through
 /// without cloning. Field-level layout refusals from `place_at` report the emitted `b_N` name
 /// (avoiding rewriting a nested struct's own `b_N` field); recursive-enum refusals keep `N`.

@@ -1214,10 +1214,15 @@ test "abi.C SIMD typedefs emit MSVC ARM64 __n64/__n128 (never ABI-mismatched str
     }
 }
 
-test "abi.C refuses names reserved by <stddef.h> and <stdint.h>" {
-    for reserved in ["NULL", "offsetof", "size_t", "ptrdiff_t", "int32_t", "uint64_t", "uintptr_t", "SIZE_MAX"] {
+test "abi.C refuses names reserved by C standard headers" {
+    for reserved in [
+        "NULL", "offsetof", "size_t", "ptrdiff_t", "int32_t", "uint64_t", "uintptr_t", "SIZE_MAX",
+        "RSIZE_MAX", "rsize_t", "EOF", "TRUE", "FALSE", "errno", "stdin", "stdout", "stderr",
+    ] {
         let d = strukt(reserved, [fld("raw", U64)], lay(std.meta.Repr.C { nopad: false }, 0, []))
         assert emitted(derive_c(extended(9, [d], []))) == "!: type name `${reserved}` is not a legal non-keyword C identifier"
+        let dm = strukt(reserved, [fld("raw", U64)], lay(std.meta.Repr.C { nopad: false }, 0, []))
+        assert emitted(derive_metal(extended(9, [dm], []))) == "!: type name `${reserved}` is not a legal non-keyword Metal identifier"
     }
     let field = strukt("HasReservedField", [fld("size_t", U64)], lay(std.meta.Repr.C { nopad: false }, 0, []))
     assert emitted(derive_c(extended(9, [field], []))) == "!size_t: field name `size_t` is not a legal non-keyword C identifier"

@@ -37,11 +37,62 @@ pub enum SimdLane {
 /// Which parts of a C source buffer [[has_ident]] and [[collect_idents]] inspect.
 @derive(Copy, Eq)
 pub enum ScanMode {
-    /// Scan every byte, including string literals and comments.
+    /// Scan every byte, including string literals, character constants, and comments.
     All
-    /// Skip double-quoted string literals (with backslash escapes), `/* ... */` block comments,
-    /// and `// ...` line comments.
+    /// Skip double-quoted string literals and single-quoted character constants (with backslash
+    /// escapes), `/* ... */` block comments, and `// ...` line comments.
     CodeOnly
+}
+
+/// Byte-level C lexical state for skipping comments, string literals, and character constants.
+@derive(Copy, Eq)
+pub enum ScanState {
+    /// Ordinary code outside comments and literals.
+    Code
+    /// Immediately after `/` in code, before seeing whether `/` or `*` opens a comment.
+    Slash
+    /// Inside a `//` line comment until a newline (callers handle phase-2 line splicing).
+    Line
+    /// Inside a `/* ... */` block comment.
+    Block
+    /// Immediately after `*` inside a block comment.
+    BlockStar
+    /// Inside a `"` string literal or `'` character constant delimited by `delim`.
+    Quote { delim: u8 }
+    /// Immediately after `\` inside a `Quote` literal delimited by `delim`.
+    QuoteEsc { delim: u8 }
+}
+
+/// Advance `state` by one byte `b` of C source. A `'\n'` ends a `//` comment, an unescaped `'\n'`
+/// ends a quoted literal, and either clears a trailing `/` or `*` while keeping an open block
+/// comment in `Block`.
+pub fn ScanState.step(state: ScanState, b: u8) -> ScanState {
+    match state {
+        .Code => {
+            if b == '/' { .Slash }
+            else if b == '"' || b == '\'' { .Quote { delim: b } }
+            else { .Code }
+        }
+        .Slash => {
+            if b == '/' { .Line }
+            else if b == '*' { .Block }
+            else if b == '"' || b == '\'' { .Quote { delim: b } }
+            else { .Code }
+        }
+        .Line => if b == '\n' { .Code } else { .Line }
+        .Block => if b == '*' { .BlockStar } else { .Block }
+        .BlockStar => {
+            if b == '/' { .Code }
+            else if b == '*' { .BlockStar }
+            else { .Block }
+        }
+        .Quote { delim } => {
+            if b == '\\' { .QuoteEsc { delim } }
+            else if b == delim || b == '\n' { .Code }
+            else { .Quote { delim } }
+        }
+        .QuoteEsc { delim } => .Quote { delim }
+    }
 }
 
 /// Whether `name` is a non-empty ASCII C identifier (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -134,7 +185,7 @@ pub fn is_std_macro(name: str) -> bool {
 /// Whether `name` is a C23 macro added to `<stddef.h>` (`unreachable`) or `<stdint.h>` (`*_WIDTH`).
 /// Kept separate from [[is_std_macro]] so callers can escape generated non-ABI names and include
 /// guards without rejecting explicit C11 `@export` symbol names.
-pub fn is_c23_std_macro(name: str) -> bool {
+priv fn is_c23_std_macro(name: str) -> bool {
     match name {
         "unreachable" | "SIZE_WIDTH" | "PTRDIFF_WIDTH" | "WCHAR_WIDTH" | "WINT_WIDTH"
         | "SIG_ATOMIC_WIDTH" | "INT8_WIDTH" | "INT16_WIDTH" | "INT32_WIDTH" | "INT64_WIDTH"
@@ -150,7 +201,7 @@ pub fn is_c23_std_macro(name: str) -> bool {
 
 /// Whether `name` is a non-underscore system, architecture, or Darwin target-conditional macro
 /// predefined by GCC or Clang in their default GNU or Darwin dialects.
-pub fn is_gnu_predefined_macro(name: str) -> bool {
+priv fn is_gnu_predefined_macro(name: str) -> bool {
     match name {
         "linux" | "unix" | "sun" | "svr4" | "SVR4" | "vms" | "VMS"
         | "i386" | "vax" | "mips" | "MIPSEB" | "MIPSEL" | "R3000" | "R4000"
@@ -206,9 +257,11 @@ priv fn is_simd_helper(name: str) -> bool {
     true
 }
 
-/// Whether `name` is a built-in typedef, helper macro, or guard macro emitted by Blood C headers
-/// (`blood_cfn_t`, `blood_f16*`, `BLOOD_ALIGN*`, `blood_align*_defined`, and
-/// `blood_simd_<scalar>x<width>[_defined]`).
+/// Whether `name` is a whole-header / compiler-emitter built-in typedef, helper macro, or guard
+/// macro (`blood_cfn_t`, `blood_f16*`, `BLOOD_ALIGN*`, `blood_align*_defined`, and
+/// `blood_simd_<scalar>x<width>[_defined]`). Does not include `abi.C`'s snippet-only prelude names
+/// (such as `blood_cfn_t_defined`, `blood_abi_memcpy`, `blood_abi_trap`, `blood_f32x4`, or
+/// `blood_iovec_t`), which `abi.C` tracks via its own `Prelude`.
 pub fn is_builtin_helper(name: str) -> bool {
     match name {
         "blood_cfn_t" | "blood_f16" | "blood_f16_defined" | "blood_f16_abi_checked"
@@ -218,13 +271,16 @@ pub fn is_builtin_helper(name: str) -> bool {
     }
 }
 
-priv fn is_reserved_ident(cand: str) -> bool {
+/// Whether `cand` is a C/C++20 keyword, standard C or C23 header macro, GNU/Darwin predefined
+/// macro, standard typedef, or whole-header built-in helper ([[is_builtin_helper]]).
+pub fn is_reserved_ident(cand: str) -> bool {
     is_keyword(cand, .CAndCpp) || is_std_macro(cand) || is_c23_std_macro(cand)
         || is_gnu_predefined_macro(cand) || is_std_typedef(cand) || is_builtin_helper(cand)
 }
 
 /// Sanitize a Blood qualified name, parameter name, or struct field into a valid C11/C++20
-/// identifier, returning `fallback` when `raw` is empty or only underscores.
+/// identifier. Returns `fallback` verbatim when `raw` is empty or only underscores, so callers
+/// must pass a valid C identifier (for example `"p0"`).
 pub fn ident(raw: str, fallback: str) -> str {
     let out = ""
     for i in 0..raw.len() {
@@ -247,19 +303,19 @@ pub fn ident(raw: str, fallback: str) -> str {
     out
 }
 
-/// Sanitize `raw` with [[ident]] and reserve a unique C identifier in `used` that is absent from
-/// `avoid` and not a C/C++ keyword, standard-header or GNU predefined macro, standard typedef, or
-/// built-in header helper, retrying with `_${index}` and then `_${index}_${k}` (`k = 1, 2, ...`).
+/// Sanitize `raw` with [[ident]] and reserve a unique C identifier in `used` for which
+/// `is_blocked` returns `false` and [[is_reserved_ident]] is `false`, retrying with `_${index}`
+/// and then `_${index}_${k}` (`k = 1, 2, ...`).
 pub fn unique_ident(
-    raw: str, fallback: str, index: u64, avoid: std.Set<str>, mut used: std.Set<str>,
+    raw: str, fallback: str, index: u64, mut used: std.Set<str>, is_blocked: str -> bool,
 ) -> str {
     let base = ident(raw, fallback)
-    if !is_reserved_ident(base) && !avoid.contains_str(base) && used.insert_str_view(base) {
+    if !is_reserved_ident(base) && !is_blocked(base) && used.insert_str_view(base) {
         return base
     }
     let cand = "${base}_${index}"
     let k: u64 = 1
-    while is_reserved_ident(cand) || avoid.contains_str(cand) || !used.insert_str_view(cand) {
+    while is_reserved_ident(cand) || is_blocked(cand) || !used.insert_str_view(cand) {
         cand = "${base}_${index}_${k}"
         k += 1
     }
@@ -269,28 +325,16 @@ pub fn unique_ident(
 priv fn scan_next_ident(body: str, pos: u64, mode: ScanMode) -> Option<(u64, u64)> {
     let skip_noncode = mode is .CodeOnly
     let n = body.len()
+    let st: ScanState = .Code
     let i = pos
     while i < n {
         let b = body.byte(i)
-        if skip_noncode && b == '"' {
-            i += 1
-            while i < n {
-                let c = body.byte(i)
+        if skip_noncode {
+            st = st.step(b)
+            if !(st is .Code) {
                 i += 1
-                if c == '\\' && i < n { i += 1 } else if c == '"' { break }
+                continue
             }
-            continue
-        }
-        if skip_noncode && b == '/' && i + 1 < n && body.byte(i + 1) == '*' {
-            i += 2
-            while i + 1 < n && !(body.byte(i) == '*' && body.byte(i + 1) == '/') { i += 1 }
-            i = if i + 1 < n { i + 2 } else { n }
-            continue
-        }
-        if skip_noncode && b == '/' && i + 1 < n && body.byte(i + 1) == '/' {
-            i += 2
-            while i < n && body.byte(i) != '\n' { i += 1 }
-            continue
         }
         if !(std.text.is_ascii_alnum(b) || b == '_') {
             i += 1

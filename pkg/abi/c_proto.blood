@@ -1415,12 +1415,9 @@ priv fn disambiguate_param_name(
     raw: str, idx: u64, avoid: std.Set<str>, pre: Prelude, mut used: std.Set<str>,
 ) -> Option<str> {
     if !param_name_blocked(raw, avoid, pre) { return .None }
-    let blocked = avoid.clone()
-    for name in pre.reserved.items_view() { let _ = blocked.insert_str_view(name) }
-    for name in pre.seen.items_view() { let _ = blocked.insert_str_view(name) }
-    let _ = blocked.insert("blood_abi_memcpy")
-    let _ = blocked.insert("blood_abi_trap")
-    .Some(abi.c.unique_ident(raw, raw, idx, blocked, mut used))
+    .Some(abi.c.unique_ident(raw, "p${idx}", idx, mut used) { cand =>
+        param_name_blocked(cand, avoid, pre)
+    })
 }
 
 priv fn disambiguate_param_names(

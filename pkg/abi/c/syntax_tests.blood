@@ -39,10 +39,12 @@ test "standard macro, C23 macro, GNU macro, and typedef tables match expected bo
     }
     for m in ["unreachable", "SIZE_WIDTH", "INT32_WIDTH", "UINTMAX_WIDTH"] {
         assert is_c23_std_macro(m)
+        assert is_reserved_ident(m)
         assert !is_std_macro(m)
     }
     for m in ["linux", "unix", "WIN32", "MIPSEL", "TARGET_OS_MAC", "TARGET_OS_XR"] {
         assert is_gnu_predefined_macro(m)
+        assert is_reserved_ident(m)
         assert !is_std_macro(m)
     }
     for t in ["size_t", "ptrdiff_t", "wchar_t", "max_align_t", "rsize_t", "nullptr_t", "int8_t", "uint_fast64_t", "uintptr_t", "uintmax_t"] {
@@ -50,6 +52,7 @@ test "standard macro, C23 macro, GNU macro, and typedef tables match expected bo
     }
     assert !is_std_typedef("ssize_t")
     assert !is_gnu_predefined_macro("darwin")
+    assert !is_reserved_ident("darwin")
 }
 
 test "is_builtin_helper covers fixed prelude names and all 11 SIMD scalar tags" {
@@ -92,25 +95,24 @@ test "ident sanitizes punctuation, leading digits, reserved underscores, and C/C
     assert ident("gain_db", "p9") == "gain_db"
 }
 
-test "unique_ident avoids reserved names, caller avoid set, and used set with indexed suffixes" {
-    let empty = std.Set.new<str>()
+test "unique_ident avoids reserved names, caller predicate, and used set with indexed suffixes" {
     let used = std.Set.new<str>()
-    assert unique_ident("NULL", "f0", 0, empty, mut used) == "NULL_0"
-    assert unique_ident("NULL", "f1", 0, empty, mut used) == "NULL_0_1"
-    assert unique_ident("SIZE_MAX", "f2", 2, empty, mut used) == "SIZE_MAX_2"
-    assert unique_ident("blood_f16_abi_checked", "f3", 3, empty, mut used) == "blood_f16_abi_checked_3"
-    assert unique_ident("blood_simd_f32x4", "f4", 4, empty, mut used) == "blood_simd_f32x4_4"
-    assert unique_ident("blood_simd_f32x4_defined", "f5", 5, empty, mut used) == "blood_simd_f32x4_defined_5"
-    assert unique_ident("", "NULL", 6, empty, mut used) == "NULL_6"
-    assert unique_ident("_", "int", 7, empty, mut used) == "int_7"
-    assert unique_ident("ok", "f8", 8, empty, mut used) == "ok"
+    assert unique_ident("NULL", "f0", 0, mut used) { _ => false } == "NULL_0"
+    assert unique_ident("NULL", "f1", 0, mut used) { _ => false } == "NULL_0_1"
+    assert unique_ident("SIZE_MAX", "f2", 2, mut used) { _ => false } == "SIZE_MAX_2"
+    assert unique_ident("blood_f16_abi_checked", "f3", 3, mut used) { _ => false } == "blood_f16_abi_checked_3"
+    assert unique_ident("blood_simd_f32x4", "f4", 4, mut used) { _ => false } == "blood_simd_f32x4_4"
+    assert unique_ident("blood_simd_f32x4_defined", "f5", 5, mut used) { _ => false } == "blood_simd_f32x4_defined_5"
+    assert unique_ident("", "NULL", 6, mut used) { _ => false } == "NULL_6"
+    assert unique_ident("_", "int", 7, mut used) { _ => false } == "int_7"
+    assert unique_ident("ok", "f8", 8, mut used) { _ => false } == "ok"
 
     let avoid = std.Set.new<str>()
     let _ = avoid.insert("MyTy")
     let _ = avoid.insert("MyTy_0")
-    assert unique_ident("MyTy", "p0", 0, avoid, mut used) == "MyTy_0_1"
-    assert unique_ident("MyTy", "p0", 0, avoid, mut used) == "MyTy_0_2"
-    assert unique_ident("fresh", "p1", 1, avoid, mut used) == "fresh"
+    assert unique_ident("MyTy", "p0", 0, mut used) { c => avoid.contains_str(c) } == "MyTy_0_1"
+    assert unique_ident("MyTy", "p0", 0, mut used) { c => avoid.contains_str(c) } == "MyTy_0_2"
+    assert unique_ident("fresh", "p1", 1, mut used) { c => avoid.contains_str(c) } == "fresh"
 }
 
 test "has_ident and collect_idents agree across strings, escapes, and comments" {
@@ -131,6 +133,14 @@ test "has_ident and collect_idents agree across strings, escapes, and comments" 
     assert has_ident(body, "LINE_TOK", .All)
     assert !has_ident("/* unterminated UNTERM", "UNTERM", .CodeOnly)
     assert !has_ident("\"unterminated UNTERM", "UNTERM", .CodeOnly)
+    assert has_ident("char q = '\"'; int LIVE;", "LIVE", .CodeOnly)
+    assert has_ident("char a = '\\''; char b = '\\\\'; int AFTER;", "AFTER", .CodeOnly)
+    assert has_ident("\"/* not comment */\" int X;", "X", .CodeOnly)
+    assert !has_ident("/*/ STILL_OPEN", "STILL_OPEN", .CodeOnly)
+    assert has_ident("/**/CLOSED", "CLOSED", .CodeOnly)
+    assert has_ident("x/LIVE", "LIVE", .CodeOnly)
+    assert has_ident("// c\nint Y;", "Y", .CodeOnly)
+    assert !has_ident("123FOO", "FOO", .CodeOnly)
 }
 
 test "include_guard and pick_guard sanitize paths, apply prefix, and avoid collisions" {
@@ -164,8 +174,13 @@ test "declarator formats named, pointer, abstract, and multi-dimensional array d
 }
 
 test "prelude helpers emit exact guarded and unguarded C snippets" {
-    assert align_prelude() == "#ifndef blood_align_defined\n#define blood_align_defined\n#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))\n#define BLOOD_ALIGN(blood_align_n) alignas(blood_align_n)\n#elif defined(_MSC_VER) && !defined(__clang__)\n#define BLOOD_ALIGN(blood_align_n) __declspec(align(blood_align_n))\n#elif defined(__clang__) || defined(__GNUC__)\n#define BLOOD_ALIGN(blood_align_n) __attribute__((__aligned__(blood_align_n)))\n#else\n#error \"BLOOD_ALIGN requires Clang, GCC, MSVC, or C++11+ for record-level alignment\"\n#endif\n#endif\n"
-    assert alignas_prelude() == "#ifndef blood_alignas_defined\n#define blood_alignas_defined\n#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))\n#define BLOOD_ALIGNAS(blood_alignas_n) alignas(blood_alignas_n)\n#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define BLOOD_ALIGNAS(blood_alignas_n) alignas(blood_alignas_n)\n#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n#define BLOOD_ALIGNAS(blood_alignas_n) _Alignas(blood_alignas_n)\n#elif defined(_MSC_VER) && !defined(__clang__)\n#define BLOOD_ALIGNAS(blood_alignas_n) __declspec(align(blood_alignas_n))\n#elif defined(__clang__) || defined(__GNUC__)\n#define BLOOD_ALIGNAS(blood_alignas_n) __attribute__((__aligned__(blood_alignas_n)))\n#else\n#error \"BLOOD_ALIGNAS requires C11+, C++11+, Clang, GCC, or MSVC for field alignment\"\n#endif\n#endif\n"
+    // Full byte-for-byte alignment blocks are checked in pkg/abi/abi_bridge_tests.blood.
+    let align = align_prelude()
+    assert align.starts_with("#ifndef blood_align_defined\n#define blood_align_defined\n")
+    assert align.contains("#define BLOOD_ALIGN(blood_align_n)") && align.ends_with("#endif\n#endif\n")
+    let alignas = alignas_prelude()
+    assert alignas.starts_with("#ifndef blood_alignas_defined\n#define blood_alignas_defined\n")
+    assert alignas.contains("#define BLOOD_ALIGNAS(blood_alignas_n)") && alignas.ends_with("#endif\n#endif\n")
     assert f16_prelude() == "#ifndef blood_f16_defined\n#define blood_f16_defined\n#if defined(__FLT16_MANT_DIG__)\ntypedef _Float16 blood_f16;\n#else\ntypedef uint16_t blood_f16;\n#endif\n#endif\n"
     assert f16_abi_check_prelude() == "#ifndef blood_f16_abi_checked\n#define blood_f16_abi_checked 1\n#if !defined(__FLT16_MANT_DIG__)\n#error \"by-value blood_f16 prototypes require native _Float16 support (Clang or GCC 12+)\"\n#endif\n#endif\n"
     assert cfn_prelude() == "typedef void (*blood_cfn_t)(void);\n"
