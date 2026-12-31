@@ -115,13 +115,24 @@ jobs:
   # Reads the PR's file list via a blobless git diff of the merge commit (zero REST API calls), so
   # the heavy jobs start in seconds and in parallel with `check` without burning the GITHUB_TOKEN
   # rate limit. A manual dispatch runs every job.
+  schedule-gate:
+    name: schedule-gate
+    if: (github.repository == 'anomalyco/blood' && github.event_name == 'schedule') || github.event_name == 'workflow_dispatch'
+    permissions:
+      actions: read
+    uses: ./.github/workflows/schedule-gate.yml
+    with:
+      workflow_file: ci.yml
+      sentinel_job: check
+      find_prev_good: true
+
   scope:
+    needs: schedule-gate
     if: (github.repository == 'anomalyco/blood' && github.event_name == 'schedule') || github.event_name == 'workflow_dispatch'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
-      actions: read
     outputs:
       run: ${{ steps.scope.outputs.run }}
       base_sha: ${{ steps.scope.outputs.base_sha }}
@@ -138,56 +149,9 @@ jobs:
       api_diff: ${{ steps.scope.outputs.api_diff }}
       ratchet_diff: ${{ steps.scope.outputs.ratchet_diff }}
     steps:
-      # On schedule, check prior scheduled runs on dev before checking out. Only completed runs
-      # with conclusion success or failure count as tested (excluding cancelled, skipped,
-      # startup_failure, timed_out, and action_required). A prior failure exits 1 on run_attempt 1
-      # so the unchanged red SHA is neither rebuilt every hour nor masked as green; re-runs
-      # (run_attempt > 1) bypass the skip. Also records the newest prior green scheduled SHA as
-      # the diff base for incremental scoping, compiler-tests selection, and ratchet-diff.
-      - id: gate
-        name: Check prior scheduled runs on dev
-        if: github.event_name == 'schedule'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          HEAD_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          prev_good=""
-          runs_json=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=schedule&branch=dev&per_page=50" 2>/dev/null || true)
-          if [ -n "$runs_json" ]; then
-            if [ "$RUN_ATTEMPT" = "1" ]; then
-              head_ok=$(jq -r --argjson rid "$RUN_ID" --arg sha "$HEAD_SHA" \
-                '[.workflow_runs[]? | select(.id != $rid and .status == "completed" and .conclusion == "success" and .head_sha == $sha)][0].id // empty' \
-                <<< "$runs_json" 2>/dev/null || true)
-              if [ -n "$head_ok" ]; then
-                { echo "skip=true"; echo "prev_good_sha="; } >> "$GITHUB_OUTPUT"
-                echo "dev is still at ${HEAD_SHA:0:9}, already passed scheduled run https://github.com/$REPO/actions/runs/$head_ok." >> "$GITHUB_STEP_SUMMARY"
-                exit 0
-              fi
-              head_fail=$(jq -r --argjson rid "$RUN_ID" --arg sha "$HEAD_SHA" \
-                '[.workflow_runs[]? | select(.id != $rid and .status == "completed" and .conclusion == "failure" and .head_sha == $sha)][-1].id // empty' \
-                <<< "$runs_json" 2>/dev/null || true)
-              if [ -n "$head_fail" ]; then
-                { echo "skip=true"; echo "prev_good_sha="; } >> "$GITHUB_OUTPUT"
-                echo "::error::dev is still at ${HEAD_SHA:0:9}, which failed scheduled run $head_fail (skipping duplicate hourly run; re-run or dispatch manually to retry)."
-                echo "dev is still at ${HEAD_SHA:0:9}, which failed prior scheduled run https://github.com/$REPO/actions/runs/$head_fail. Skipping duplicate hourly run; re-run or dispatch manually to retry." >> "$GITHUB_STEP_SUMMARY"
-                exit 1
-              fi
-            fi
-            cand=$(jq -r --argjson rid "$RUN_ID" --arg sha "$HEAD_SHA" \
-              '[.workflow_runs[]? | select(.id < $rid and .status == "completed" and .conclusion == "success" and .head_sha != $sha)][0].head_sha // empty' \
-              <<< "$runs_json" 2>/dev/null || true)
-            if [[ "$cand" =~ ^[0-9a-f]{40}$ ]]; then
-              prev_good="$cand"
-            fi
-          fi
-          { echo "skip=false"; echo "prev_good_sha=$prev_good"; } >> "$GITHUB_OUTPUT"
       # Sparse checkout keeps scope fast: only the git object database (trees, no blobs) is needed.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'schedule' && steps.gate.outputs.skip != 'true' && steps.gate.outputs.prev_good_sha != '')
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'schedule' && needs.schedule-gate.outputs.run == 'true' && needs.schedule-gate.outputs.prev_good_sha != '')
         with:
           fetch-depth: 2
           filter: blob:none
@@ -199,8 +163,8 @@ jobs:
       - id: scope
         env:
           EVENT: ${{ github.event_name }}
-          GATE_SKIP: ${{ steps.gate.outputs.skip }}
-          SCHEDULE_BASE: ${{ steps.gate.outputs.prev_good_sha }}
+          GATE_RUN: ${{ needs.schedule-gate.outputs.run }}
+          SCHEDULE_BASE: ${{ needs.schedule-gate.outputs.prev_good_sha }}
           PR: ${{ github.event.pull_request.number }}
           EXPECTED: ${{ github.event.pull_request.changed_files }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -227,10 +191,11 @@ jobs:
               echo "ratchet_diff=false"
             } >> "$GITHUB_OUTPUT"
           }
+          VERIFIED_SCHEDULE_BASE=""
           emit_all_true() {
             {
               echo "run=true"
-              echo "base_sha="
+              echo "base_sha=$VERIFIED_SCHEDULE_BASE"
               echo "compiler=true"
               echo "workspace_pkg=true"
               echo "pr_tests=true"
@@ -251,12 +216,16 @@ jobs:
             exit 0
           }
           if [ "$EVENT" = schedule ]; then
-            if [ "$GATE_SKIP" = true ]; then
+            if [ "$GATE_RUN" != true ]; then
               emit_all_false
               exit 0
             fi
-            if [ -z "$SCHEDULE_BASE" ]; then
-              fail_closed "No prior green scheduled ci.yml run found on dev"
+            # Refuse to run without a verified baseline so a partial scheduled run can never
+            # skip changed compiler/std tests and become the next green baseline. Exiting 1 here
+            # keeps the `check` sentinel skipped so the next tick retries cleanly.
+            if ! [[ "$SCHEDULE_BASE" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::scope: no prior green scheduled ci.yml baseline SHA available; refusing to advance baseline without running selected tests."
+              exit 1
             fi
           elif [ "$EVENT" != pull_request ] && [ "$EVENT" != merge_group ]; then
             emit_all_true
@@ -276,16 +245,22 @@ jobs:
           [[ "$EVENT_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_closed "Invalid merge SHA '$EVENT_MERGE_SHA'"
           MERGE_SHA=$(git rev-parse --verify HEAD 2>/dev/null || true)
           [ "$MERGE_SHA" = "$EVENT_MERGE_SHA" ] || fail_closed "Checked out HEAD ($MERGE_SHA) != event merge SHA ($EVENT_MERGE_SHA)"
-          if [ "$EVENT" = merge_group ] || [ "$EVENT" = schedule ]; then
-            if [ "$EVENT" = schedule ]; then
-              BASE_P="$SCHEDULE_BASE"
-            else
-              BASE_P="$EVENT_MERGE_BASE_SHA"
-            fi
-            [[ "$BASE_P" =~ ^[0-9a-f]{40}$ ]] || fail_closed "Invalid $EVENT base_sha '$BASE_P'"
+          if [ "$EVENT" = schedule ]; then
+            BASE_P="$SCHEDULE_BASE"
             if ! git cat-file -e "$BASE_P^{commit}" 2>/dev/null; then
               if ! GIT_TERMINAL_PROMPT=0 git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$BASE_P" 2>/dev/null; then
-                fail_closed "Unable to fetch $EVENT base_sha $BASE_P"
+                echo "::error::scope: unable to fetch schedule base_sha $BASE_P (sentinel stays skipped so next tick retries)."
+                exit 1
+              fi
+            fi
+            git cat-file -e "$BASE_P^{commit}" 2>/dev/null || { echo "::error::scope: schedule base_sha $BASE_P is unavailable"; exit 1; }
+            VERIFIED_SCHEDULE_BASE="$BASE_P"
+          elif [ "$EVENT" = merge_group ]; then
+            [[ "$EVENT_MERGE_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_closed "Invalid merge_group base_sha '$EVENT_MERGE_BASE_SHA'"
+            BASE_P="$EVENT_MERGE_BASE_SHA"
+            if ! git cat-file -e "$BASE_P^{commit}" 2>/dev/null; then
+              if ! GIT_TERMINAL_PROMPT=0 git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$BASE_P" 2>/dev/null; then
+                fail_closed "Unable to fetch merge_group base_sha $BASE_P"
               fi
             fi
           else
@@ -385,7 +360,7 @@ jobs:
           # and compiler/drive/guide_data.blood to OUT_PR_TESTS instead of triggering full Linux +
           # macOS k2-stage2 self-builds. Production std/sys/pal/win/* stays in OUT_COMPILER because
           # std compiles it on Linux/macOS behind runtime target checks.
-          COMPILER_SCOPE_RE='^(compiler/|std/|pkg/(binfmt|core|diff|toml|verify)/|workspace\.blood$|package\.blood$|tools/bootstrap-members\.txt$|tools/stage-bootstrap-ws\.sh$|tools/k2-stage2\.sh$|tools/query-arm64-test\.sh$|tools/smoke-real-pkg\.sh$|\.github/actions/|\.github/release/(lib\.sh|seed\.(sh|json))$|\.github/workflows/ci\.yml$)'
+          COMPILER_SCOPE_RE='^(compiler/|std/|pkg/(binfmt|core|diff|toml|verify)/|workspace\.blood$|package\.blood$|tools/bootstrap-members\.txt$|tools/stage-bootstrap-ws\.sh$|tools/k2-stage2\.sh$|tools/query-arm64-test\.sh$|tools/smoke-real-pkg\.sh$|tools/dev-x64-oracle\.sh$|\.github/actions/|\.github/release/(lib\.sh|seed\.(sh|json))$|\.github/workflows/(ci|schedule-gate)\.yml$)'
           COMPILER_TEST_ONLY_RE='^(compiler/|std/|pkg/verify/).*((_tests|_test|_spec)\.blood$|/tests\.blood$)'
           # pkg/{binfmt,core,diff} are outside blood-dev ci select-tests' roots; their
           # test-only edits are checked and run by apps-check (bdev ci pkg-tests --all-reaching).
@@ -481,7 +456,8 @@ jobs:
           if match_scope "$CHANGED_FILE" -e '^(tools/install/install(\.sh|_sh_test\.sh)$|\.github/workflows/ci\.yml$)'; then OUT_INSTALL=true; fi
           if match_scope "$NO_PKG_TEST_FILE" -e '^(pkg/|std/|compiler/drive_core/|compiler/drive/pkg|compiler/drive/packages/|compiler/emit/|compiler/link/|workspace\.blood$|package\.blood$|\.github/workflows/ci\.yml$|\.github/workflows/windows\.yml$)'; then OUT_CLEAN_ROOM=true; fi
           if match_scope "$CHANGED_FILE" -e '(^|/)package\.blood$|(^|/)workspace\.blood$|^\.github/release/seed\.json$|^\.github/workflows/ci\.yml$'; then OUT_SEED_CHECK=true; fi
-          if match_scope "$CODE_CHANGED_FILE" -e '^compiler/own/'; then OUT_OWN_FULL=true; fi
+          if match_scope "$CODE_CHANGED_FILE" -e '^compiler/(own|check)/'; then OUT_OWN_FULL=true; fi
+          if [ "$EVENT" = schedule ] && [ "$OUT_COMPILER" = true ]; then OUT_OWN_FULL=true; fi
           if match_scope "$CHANGED_FILE" -e '^(UPGRADE\.md$|releases/pending/)'; then
             OUT_API_DIFF=true
           else
@@ -496,11 +472,9 @@ jobs:
             fi
           fi
           if match_scope "$CODE_CHANGED_FILE" -e '^(std/|compiler/|apps/|pkg/|blood-lint\.json$|\.github/actions/build-bdev/|tools/build-bdev\.sh$|\.github/workflows/ratchet-diff\.yml$|\.github/release/(lib\.sh|seed\.(sh|json))$)'; then OUT_RATCHET_DIFF=true; fi
-          OUT_BASE_SHA=""
-          if [ "$EVENT" = schedule ]; then OUT_BASE_SHA="$BASE_P"; fi
           {
             echo "run=true"
-            echo "base_sha=$OUT_BASE_SHA"
+            echo "base_sha=$VERIFIED_SCHEDULE_BASE"
             echo "compiler=$OUT_COMPILER"
             echo "workspace_pkg=$OUT_WORKSPACE_PKG"
             echo "pr_tests=$OUT_PR_TESTS"
@@ -1157,7 +1131,7 @@ jobs:
       # base.sha fallback). For merge_group, use github.event.merge_group.base_sha, fetch it
       # explicitly, and fail closed if empty or missing.
       - name: PR-touched compiler and std tests
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'schedule' && needs.scope.outputs.base_sha != '')
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule'
         timeout-minutes: 15
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -1258,6 +1232,7 @@ jobs:
           grep -E '^(std/crypto/|std/os/ktls|std/sys/.*tls_roots|pkg/tls/|pkg/http/tls/)' "$RUNNER_TEMP/pr-tests.txt" > "$RUNNER_TEMP/crypto-tests.txt" || true
           if [ -s "$RUNNER_TEMP/crypto-tests.txt" ]; then
             mapfile -t ctests < "$RUNNER_TEMP/crypto-tests.txt"
+            # Keep the scrub/nocache crypto pass read-only against the already-warmed store.
             BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood --read-only-store test --all-reaching "${ctests[@]}"
           fi
           if [ "${#parse_repo_tests[@]}" -gt 0 ]; then
