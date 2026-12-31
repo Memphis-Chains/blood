@@ -60,13 +60,15 @@ pub fn std.text.decompose(c: std.text.Char) -> Option<std.text.Decomposition> {
 /// [[std.text.unicode_version]]. Includes algorithmic Hangul decomposition and excludes
 /// compatibility mappings (`NFKD`).
 pub fn std.text.nfd(s: str) -> str {
-    if std.text.is_ascii(s) { return s.clone() }
+    // Copy via raw_str_view (inline for <= 23 B) so borrowed slices stay accepted without view_escapes.
+    if std.text.is_ascii(s) { return raw_str_view(s) }
     let scalars: Vec<u32> = Vec.with_capacity<u32>(s.len())
-    for c: u32 in std.text.chars(s) { ucd_push_decomposed(c, .Expand, mut scalars) }
+    for c: u32 in std.text.chars(s) { ucd_push_decomposed(mut scalars, c, .Expand) }
     ucd_pack_and_order(mut scalars)
-    let out: str = std.text.with_capacity(s.len())
-    for i in 0..scalars.len() { std.text.push_scalar(mut out, scalars[i] & 0x1fffff) }
-    out
+    // Pre-size via Builder rather than std.text.with_capacity so callers stay TestTier.Pure.
+    let out = std.text.Builder.with_capacity(s.len())
+    for i in 0..scalars.len() { let _ = out.push_scalar(scalars[i] & 0x1fffff) }
+    out.finish()
 }
 
 /// Returns `s` in Unicode Normalization Form C (canonical decomposition followed by canonical
@@ -74,14 +76,16 @@ pub fn std.text.nfd(s: str) -> str {
 /// `Full_Composition_Exclusion` and compatibility mappings (`NFKC`), and includes algorithmic
 /// Hangul composition.
 pub fn std.text.nfc(s: str) -> str {
-    if std.text.is_ascii(s) { return s.clone() }
+    // Copy via raw_str_view (inline for <= 23 B) so borrowed slices stay accepted without view_escapes.
+    if std.text.is_ascii(s) { return raw_str_view(s) }
     let scalars: Vec<u32> = Vec.with_capacity<u32>(s.len())
-    for c: u32 in std.text.chars(s) { ucd_push_decomposed(c, .Keep, mut scalars) }
+    for c: u32 in std.text.chars(s) { ucd_push_decomposed(mut scalars, c, .Keep) }
     ucd_pack_and_order(mut scalars)
     let written = ucd_compose_ordered(mut scalars)
-    let out: str = std.text.with_capacity(s.len())
-    for i in 0..written { std.text.push_scalar(mut out, scalars[i]) }
-    out
+    // Pre-size via Builder rather than std.text.with_capacity so callers stay TestTier.Pure.
+    let out = std.text.Builder.with_capacity(s.len())
+    for i in 0..written { let _ = out.push_scalar(scalars[i]) }
+    out.finish()
 }
 
 /// Checkpoints store `(next key base, byte offset)` every 32 ranges. Each row
@@ -159,8 +163,8 @@ priv fn ucd_compose_char(a: u32, b: u32) -> Option<std.text.Char> {
 }
 
 /// Stable sort for out-of-order combining-mark runs: zero-allocation insertion
-/// sort for short runs, and linear counting sort above 32 marks because
-/// canonically long mark runs must stay O(n).
+/// sort for short runs, and linear counting sort above 32 marks so arbitrarily
+/// long mark runs stay O(n).
 priv fn ucd_order_marks(mut run: [u32]) {
     if run.len() <= 32 {
         for i in 1..run.len() {
@@ -210,7 +214,7 @@ priv fn ucd_pack_and_order(mut scalars: Vec<u32>) {
             run = i + 1
             unordered = false
         } else {
-            if i > run && cls < scalars[i - 1] >> 24 { unordered = true }
+            if i > run && cls < (scalars[i - 1] >> 24) { unordered = true }
             scalars[i] = cp | (cls << 24)
         }
     }
@@ -257,17 +261,20 @@ priv fn ucd_decompose_table(cp: u32) -> (u32, u32) {
     (first, second)
 }
 
-/// Whether `ucd_push_decomposed` keeps Hangul syllables intact for later
-/// composition or expands them to jamo for canonical decomposition.
+/// Whether `ucd_push_decomposed` keeps precomposed Hangul syllables intact or
+/// expands them to jamo.
 @derive(Copy)
-priv enum HangulDecomp {
+priv enum HangulSyllables {
     Keep,
     Expand,
 }
 
-/// Append `cp`'s canonical decomposition leaves to `out`. `.Keep` leaves
-/// precomposed Hangul syllables intact so NFC can compose a following T.
-priv fn ucd_push_decomposed(cp: u32, hangul: HangulDecomp, mut out: Vec<u32>) {
+/// Append `cp`'s canonical decomposition leaves to `out`. `.Keep` avoids
+/// expanding and recomposing precomposed Hangul syllables in NFC; the final NFC
+/// result matches `.Expand` after ordering and composition because Hangul jamo
+/// and syllables are CCC-0 starters absent from `UCD_PAIRS`, so only an `LV`
+/// syllable can compose with a following `T`.
+priv fn ucd_push_decomposed(mut out: Vec<u32>, cp: u32, hangul: HangulSyllables) {
     if cp < 0xc0 {
         out.push(cp)
         return
@@ -287,8 +294,8 @@ priv fn ucd_push_decomposed(cp: u32, hangul: HangulDecomp, mut out: Vec<u32>) {
     }
     let (a, b) = ucd_decompose_table(cp)
     if a != 0 {
-        ucd_push_decomposed(a, hangul, mut out)
-        if b != 0 { ucd_push_decomposed(b, hangul, mut out) }
+        ucd_push_decomposed(mut out, a, hangul)
+        if b != 0 { ucd_push_decomposed(mut out, b, hangul) }
         return
     }
     out.push(cp)
