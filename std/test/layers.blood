@@ -96,13 +96,15 @@ pub layer std.sys.Stdio.Full: std.sys.Stdio {
 }
 
 /// The state behind one `std.sys.Stdio.Capture`: the input still to hand out (`stdin` from `pos`
-/// on), everything written to stdout and stderr, and whether descriptors read as terminals.
+/// on), everything written to stdout and stderr, whether descriptors read as terminals, and the
+/// configured stdout write fault.
 priv struct StdioCaptureState {
     priv stdin: Vec<u8>,
     priv pos: u64,
     priv stdout: Vec<u8>,
     priv stderr: Vec<u8>,
     priv tty: bool,
+    priv stdout_error: Option<std.sys.IoKind>,
 }
 
 /// `bytes` as owned UTF-8 text, failing `Malformed` at the first invalid byte.
@@ -119,6 +121,7 @@ priv fn stdio_capture_empty() -> StdioCaptureState {
         stdout: Vec.new<u8>(),
         stderr: Vec.new<u8>(),
         tty: false,
+        stdout_error: Option.None,
     }
 }
 
@@ -141,6 +144,13 @@ priv fn stdio_capture_feed_text(state: std.sync.Shared<std.sync.Mutex<StdioCaptu
 priv fn stdio_capture_set_tty(state: std.sync.Shared<std.sync.Mutex<StdioCaptureState>>, on: bool) {
     std.sync.Shared.with_mutex<StdioCaptureState, ()>(state, |mut st: StdioCaptureState| {
         st.tty = on
+    })
+}
+
+@inline
+priv fn stdio_capture_set_stdout_error(state: std.sync.Shared<std.sync.Mutex<StdioCaptureState>>, kind: Option<std.sys.IoKind>) {
+    std.sync.Shared.with_mutex<StdioCaptureState, ()>(state, |mut st: StdioCaptureState| {
+        st.stdout_error = kind
     })
 }
 
@@ -204,10 +214,19 @@ priv fn stdio_capture_read_in_max(state: std.sync.Shared<std.sync.Mutex<StdioCap
 }
 
 @inline
-priv fn stdio_capture_write_out(state: std.sync.Shared<std.sync.Mutex<StdioCaptureState>>, bytes: [u8]) {
-    std.sync.Shared.with_mutex<StdioCaptureState, ()>(state, |mut st: StdioCaptureState| {
-        st.stdout.push_bytes(bytes)
+priv fn stdio_capture_write_out(
+    state: std.sync.Shared<std.sync.Mutex<StdioCaptureState>>,
+    bytes: [u8],
+) fails { std.sys.IoError } {
+    let fault = std.sync.Shared.with_mutex<StdioCaptureState, Option<std.sys.IoKind>>(state, { mut st: StdioCaptureState =>
+        if st.stdout_error is .None {
+            st.stdout.push_bytes(bytes)
+        }
+        st.stdout_error
     })
+    if fault is .Some(kind) {
+        fail std.sys.io(kind, "<stdout>")
+    }
 }
 
 @inline
@@ -236,9 +255,12 @@ priv fn stdio_capture_is_tty(state: std.sync.Shared<std.sync.Mutex<StdioCaptureS
 }
 
 /// Internal control service for `std.sys.Stdio.Capture` (no duplicate `std.sys.Stdio` ops).
-/// Call `std.sys.Stdio.Capture.{feed, feed_text, set_tty, stdout_bytes, stderr_bytes, stdout_text,
-/// stderr_text, stdin_left, clear_stdout, clear_stderr}` rather than its ops directly; list
+/// Call `std.sys.Stdio.Capture.{feed, feed_text, set_tty, set_stdout_error, stdout_bytes,
+/// stderr_bytes, stdout_text, stderr_text, stdin_left, clear_stdout, clear_stderr}` rather than
+/// its ops directly; list
 /// `std.sys.Stdio.CaptureControl` in `needs { ... }` on helpers that drive captured stdio.
+/// Custom layers implementing this service should forward `set_stdout_error` to
+/// `std.sys.Stdio.Capture` if wrapping it; the default body is a no-op.
 pub shareable service std.sys.Stdio.CaptureControl {
     /// Appends `bytes` to the input a later `read_in` hands out.
     fn feed(bytes: [u8]);
@@ -246,6 +268,16 @@ pub shareable service std.sys.Stdio.CaptureControl {
     fn feed_text(s: str);
     /// Makes `is_tty` answer `on` for every descriptor.
     fn set_tty(on: bool);
+    /// Makes subsequent `write_out` (and default `write_out_no_sigpipe`) calls fail with
+    /// `std.sys.io(kind, "<stdout>")` without appending to stdout, or clears the fault on `.None`.
+    /// Stderr capture is unaffected, and `clear_stdout` leaves the fault set.
+    ///
+    /// The default body is a no-op; custom layers wrapping `std.sys.Stdio.Capture` should
+    /// forward this op to it.
+    fn set_stdout_error(kind: Option<std.sys.IoKind>) {
+        let _ = kind;
+        ()
+    }
     /// stdout's bytes so far, as a fresh independent list without draining.
     fn stdout_bytes() -> Vec<u8>;
     /// stderr's bytes so far, as a fresh independent list without draining.
@@ -267,7 +299,8 @@ pub shareable service std.sys.Stdio.CaptureControl {
 /// `std.sys.Stdio.Capture.stdout_text` reads the bytes a test checks. Provide
 /// `std.sys.Stdio.Capture` alone — each `provide` creates fresh state shared by `std.sys.Stdio`
 /// and `std.sys.Stdio.CaptureControl` behind one mutex, so a worker may write while the test reads.
-/// For custom readers or fault injection, provide `std.sys.Stdio.Capture` on the outside and a
+/// Use `std.sys.Stdio.Capture.set_stdout_error` for stdout faults (including `write_out_no_sigpipe`);
+/// for custom readers or other faults, provide `std.sys.Stdio.Capture` on the outside and a
 /// narrower `std.sys.Stdio` wrapper forwarding `needs { std.sys.Stdio }` inside it.
 pub layer std.sys.Stdio.Capture: std.sys.Stdio, std.sys.Stdio.CaptureControl {
     let state: std.sync.Shared<std.sync.Mutex<StdioCaptureState>> =
@@ -281,7 +314,7 @@ pub layer std.sys.Stdio.Capture: std.sys.Stdio, std.sys.Stdio.CaptureControl {
         stdio_capture_read_in_max(state, mut into, cap)
     }
     fn write_out(bytes: [u8]) fails { std.sys.IoError } {
-        stdio_capture_write_out(state, bytes)
+        stdio_capture_write_out(state, bytes)?
     }
     fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
         stdio_capture_write_err_bytes(state, bytes)
@@ -300,6 +333,9 @@ pub layer std.sys.Stdio.Capture: std.sys.Stdio, std.sys.Stdio.CaptureControl {
     }
     fn set_tty(on: bool) {
         stdio_capture_set_tty(state, on)
+    }
+    fn set_stdout_error(kind: Option<std.sys.IoKind>) {
+        stdio_capture_set_stdout_error(state, kind)
     }
     fn stdout_bytes() -> Vec<u8> {
         stdio_capture_stdout_bytes(state)
@@ -340,6 +376,14 @@ pub fn std.sys.Stdio.Capture.feed_text(s: str) needs { std.sys.Stdio.CaptureCont
 @inline
 pub fn std.sys.Stdio.Capture.set_tty(on: bool) needs { std.sys.Stdio.CaptureControl } {
     std.sys.Stdio.CaptureControl.set_tty(on)
+}
+
+/// Makes subsequent stdout writes on the active `std.sys.Stdio.Capture` fail with
+/// `std.sys.io(kind, "<stdout>")` without appending, or clears the fault on `.None`.
+/// Stderr capture is unaffected, and `clear_stdout` leaves the fault set.
+@inline
+pub fn std.sys.Stdio.Capture.set_stdout_error(kind: Option<std.sys.IoKind>) needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.CaptureControl.set_stdout_error(kind)
 }
 
 /// Returns the active `std.sys.Stdio.Capture` stdout bytes as a fresh list without draining.

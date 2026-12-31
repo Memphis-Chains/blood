@@ -78,6 +78,89 @@ test "Stdio.Capture feeds stdin, captures stdout and stderr without draining, an
     }
 }
 
+test "Stdio.Capture.set_stdout_error fails stdout writes, keeps stderr, and resets cleanly" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.write_out([65u8])?
+        std.sys.Stdio.Capture.set_stdout_error(.Some(.BrokenPipe))
+        let broken = try {
+            std.sys.Stdio.write_out([66u8])?
+            false
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path } => path == "<stdout>",
+            std.sys.IoError { .. } => false
+        }
+        assert broken
+        // Failed writes append nothing; prior buffered bytes remain intact.
+        assert std.sys.Stdio.Capture.stdout_text()? == "A"
+        // Empty writes fail while the fault is set.
+        let empty_failed = try {
+            std.sys.Stdio.write_out(b"")?
+            false
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path } => path == "<stdout>",
+            std.sys.IoError { .. } => false
+        }
+        assert empty_failed
+        // write_out_no_sigpipe inherits the default body and fails identically.
+        let no_sigpipe_failed = try {
+            std.sys.Stdio.write_out_no_sigpipe([67u8])?
+            false
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path } => path == "<stdout>",
+            std.sys.IoError { .. } => false
+        }
+        assert no_sigpipe_failed
+        assert std.sys.Stdio.Capture.stdout_text()? == "A"
+        // Stderr capture keeps working while stdout is faulted.
+        std.sys.Stdio.eprintln("warn")
+        std.sys.Stdio.write_err_bytes([33u8])?
+        assert std.sys.Stdio.Capture.stderr_text()? == "warn\n!"
+        // clear_stdout clears buffered bytes but leaves the fault set.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
+        let still_failed = try {
+            std.sys.Stdio.write_out([68u8])?
+            false
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path } => path == "<stdout>",
+            std.sys.IoError { .. } => false
+        }
+        assert still_failed
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
+        // Replacing the fault updates the error immediately.
+        std.sys.Stdio.Capture.set_stdout_error(.Some(.Other { code: std.os.ENOSPC }))
+        let enospc = try {
+            std.sys.Stdio.write_out([69u8])?
+            false
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Other { code }, path } => code == std.os.ENOSPC && path == "<stdout>",
+            std.sys.IoError { .. } => false
+        }
+        assert enospc
+        // Nested provide starts unfaulted and does not disturb the outer fault.
+        provide { std.sys.Stdio.Capture } {
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
+            std.sys.Stdio.write_out([70u8])?
+            assert std.sys.Stdio.Capture.stdout_text()? == "F"
+        }
+        let outer_still_failed = try {
+            std.sys.Stdio.write_out([71u8])?
+            false
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Other { code }, path } => code == std.os.ENOSPC && path == "<stdout>",
+            std.sys.IoError { .. } => false
+        }
+        assert outer_still_failed
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
+        // Clearing the fault restores normal writes.
+        std.sys.Stdio.Capture.set_stdout_error(.None)
+        std.sys.Stdio.write_out([72u8])?
+        assert std.sys.Stdio.Capture.stdout_text()? == "H"
+        std.sys.Stdio.Capture.set_stdout_error(.None)
+        assert std.sys.Stdio.Capture.stderr_text()? == "warn\n!"
+    }
+}
+
 test "Stdio.Capture keeps invalid UTF-8 as bytes and text reads refuse it" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.write_out([255u8])?
