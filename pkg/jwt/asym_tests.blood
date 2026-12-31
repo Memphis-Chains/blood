@@ -76,26 +76,14 @@ priv fn p384_pub_xy(tag: u8) -> [u8; 96] {
     xy
 }
 
-@overflow(wrap)
-priv fn mix_bytes(seed: u64, data: [u8]) -> u64 {
-    let h = seed
-    for i in 0..data.len() {
-        h = (h ^ data[i].to_u64()) * 0x100000001b3u64
-    }
-    h
-}
-
-@overflow(wrap)
 priv fn fill_stub_sig(domain: u8, key_bytes: [u8], msg: [u8], mut out: [u8]) {
-    let h = 0xcbf29ce484222325u64 ^ domain.to_u64()
-    h = mix_bytes(h, key_bytes)
-    h = (h ^ 0xffu64) * 0x100000001b3u64
-    h = mix_bytes(h, msg)
+    let h = std.hash.FNV_BASIS ^ domain.to_u64()
+    h = std.hash.fnv1a_from(h, key_bytes)
+    h = std.hash.fnv1a_from(h, [0xffu8])
+    h = std.hash.fnv1a_from(h, msg)
+    let rng = std.rand.seeded(h)
     for i in 0..out.len() {
-        h = h + 0x9e3779b97f4a7c15u64
-        let z = (h ^ (h >> 30u64)) * 0xbf58476d1ce4e5b9u64
-        let z2 = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
-        out[i] = ((z2 ^ (z2 >> 31u64)) & 0xffu64).to_u8()
+        out[i] = (rng.next() & 0xffu64).to_u8()
     }
 }
 
@@ -160,7 +148,7 @@ priv layer StubAsymCrypto: crypto.Crypto {
 
     fn rsa_verify(
         modulus: [u8],
-        _exponent: [u8],
+        exponent: [u8],
         padding: crypto.rsa.Padding,
         digest: crypto.rsa.Digest,
         message: [u8],
@@ -168,6 +156,8 @@ priv layer StubAsymCrypto: crypto.Crypto {
     ) -> bool fails { crypto.Error } {
         if modulus.len() >= 2 && (modulus[1] ^ 1u8) == 0xeeu8 { fail .Backend }
         if modulus.len() >= 2 && (modulus[1] ^ 1u8) == 0xddu8 { fail .InvalidKey }
+        let f4 = rsa_exp_f4()
+        if !exponent.eq(f4[0..3]) { return false }
         if signature.len() != modulus.len() { return false }
         let want = std.Vec.zeroed_u8(modulus.len())
         {
@@ -347,13 +337,38 @@ test "all 8 asymmetric algorithms round-trip, RSA-8192 sizing, and confusion/tam
     let typed = CustomClaims { sub: "alice", exp: now + 600, role: "admin" }
 
     provide { StubAsymCrypto } {
-        let rsa_algs: [jwt.Algorithm; 6] = [.RS256, .RS384, .RS512, .PS256, .PS384, .PS512]
-        for alg in rsa_algs {
+        let rsa_cases: [(jwt.Algorithm, crypto.rsa.Padding, crypto.rsa.Digest); 6] = [
+            (.RS256, .Pkcs1v15, .Sha256),
+            (.RS384, .Pkcs1v15, .Sha384),
+            (.RS512, .Pkcs1v15, .Sha512),
+            (.PS256, .Pss, .Sha256),
+            (.PS384, .Pss, .Sha384),
+            (.PS512, .Pss, .Sha512),
+        ]
+        let n_21 = make_rsa_modulus(256, 0x21u8)
+        for (alg, want_pad, want_digest) in rsa_cases {
             let sk = jwt.SigningKey.rsa_pkcs8(alg, [0x21u8, 1u8])?
             let vk = sk.verifying_key()?
             assert vk.algorithm() == alg
             let v = jwt.Validation.new(alg, now)
             let tok = jwt.sign(jwt.Header.new(alg), claims, sk)?
+            let tok_bytes: [u8] = tok
+            let dots: u64 = 0
+            let dot2: u64 = 0
+            for i in 0..tok_bytes.len() {
+                if tok_bytes[i] == '.' {
+                    dots += 1
+                    if dots == 2 { dot2 = i }
+                }
+            }
+            assert dots == 2
+            let signing_input = tok_bytes[0..dot2]
+            let sig_b64 = tok_bytes[(dot2 + 1)..tok_bytes.len()]
+            let want_sig: [u8; 256] = [0u8; 256]
+            fill_stub_sig(rsa_domain(want_pad, want_digest), n_21.view_of(), signing_input, mut want_sig)
+            let want_sig_b64_str = b64u(want_sig)
+            let want_sig_b64: [u8] = want_sig_b64_str
+            assert sig_b64.eq(want_sig_b64)
             let got = jwt.verify(tok, vk, v)?
             assert got.header.alg == alg && got.claims.sub == .Some("alice")
 
@@ -401,6 +416,9 @@ test "all 8 asymmetric algorithms round-trip, RSA-8192 sizing, and confusion/tam
         let both_rsa = jwt.Validation.with_algorithms(jwt.AlgorithmSet.only(.RS256).with(.PS256), now)
         assert (try jwt.verify(tok_rs, vk_ps, both_rsa)) == .Err(.KeyAlgorithmMismatch { key: .PS256, token: .RS256 })
         assert (try jwt.verify(tok_rs, vk_ps, jwt.Validation.new(.PS256, now))) == .Err(.AlgorithmNotAllowed { actual: .RS256 })
+        let pk_wrong_exp = crypto.rsa.PublicKey.from_components(n_rs.view_of(), [0x01u8, 0x00u8, 0x03u8])?
+        let vk_wrong_exp = jwt.VerifyingKey.rsa(.RS256, pk_wrong_exp)?
+        assert (try jwt.verify(tok_rs, vk_wrong_exp, jwt.Validation.new(.RS256, now))) == .Err(.InvalidSignature)
 
         let attacker_hs = jwt.SigningKey.hs256(n_rs.view_of())?
         let forged_hs = jwt.sign(jwt.Header.new(.HS256), claims, attacker_hs)?

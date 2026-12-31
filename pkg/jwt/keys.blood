@@ -5,8 +5,6 @@
 /// in-place key zeroization (`std.crypto.Wipe`).
 namespace jwt;
 
-priv const MAX_RSA_PKCS8_DER_BYTES: u64 = 16_384
-
 /// Flat, addressable backing storage shared by signing and verifying keys.
 ///
 /// HMAC secrets are stored verbatim in `hmac` (zeroed across `[0..cap)` via `std.crypto.Wipe` for
@@ -161,13 +159,14 @@ pub fn SigningKey.ed25519_from_array(seed: [u8; 32]) -> SigningKey {
 /// unencrypted PKCS#8 DER `PrivateKeyInfo` slice.
 ///
 /// Fails [[Error.UnsupportedAlgorithm]] when `alg` is not an RSA algorithm, and
-/// `Error.Crypto(.InvalidKey)` when `pkcs8_der` is empty or exceeds 16,384 bytes. Full PKCS#8 DER
-/// and `2048..=8192`-bit key validation runs in the active `crypto.Crypto` backend when signing or
-/// calling [[SigningKey.verifying_key]].
+/// `Error.Crypto(.InvalidKey)` when `pkcs8_der` is empty or exceeds 16,384 bytes (validated via
+/// `crypto.rsa.SecretKey.from_pkcs8_der`). Full PKCS#8 DER and `2048..=8192`-bit key validation
+/// runs in the active `crypto.Crypto` backend when signing or calling [[SigningKey.verifying_key]].
 pub fn SigningKey.rsa_pkcs8(alg: Algorithm, pkcs8_der: [u8]) -> SigningKey fails { Error } {
     if rsa_alg_params(alg) is .None { fail .UnsupportedAlgorithm }
-    if pkcs8_der.is_empty() || pkcs8_der.len() > MAX_RSA_PKCS8_DER_BYTES {
-        fail .Crypto(.InvalidKey)
+    match try crypto.rsa.SecretKey.from_pkcs8_der(pkcs8_der) {
+        .Ok(sk) => sk.wipe(),
+        .Err(err) => fail .Crypto(err),
     }
     SigningKey { mat: key_material_primary(alg, pkcs8_der) }
 }

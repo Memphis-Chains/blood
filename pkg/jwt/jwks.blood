@@ -354,6 +354,10 @@ priv fn parse_jwks_inner(json: [u8], options: Jwks.Options) -> Jwks fails { Jwks
 /// or unknown `kty`/`crv`/`alg`. Rejects private key parameters (`d`, `p`, `q`, `dp`, `dq`, `qi`,
 /// `oth`), symmetric keys (`kty: "oct"`, `k`, `HS*` `alg`), `"alg": "none"`, and duplicate JSON
 /// object member names (duplicate `kid` values across separate JWK entries are permitted).
+///
+/// A malformed or out-of-range signing key rejects the entire JWKS (fail-closed, stricter than
+/// RFC 7517 §5). EC curve membership is checked by the `crypto.Crypto` backend during `verify`,
+/// not during `parse`.
 pub fn Jwks.parse(json: [u8], options: Jwks.Options = Jwks.Options {}) -> Jwks fails { Jwks.Error } {
     if json.len() > options.max_bytes {
         fail .TooLarge { max: options.max_bytes, actual: json.len() }
