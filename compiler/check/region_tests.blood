@@ -387,3 +387,68 @@ test "checker call_type_blocker rejects forwarded empty nominal and variant slot
     let bad_arg = ty(mut generic_state, self_forwarded, fx_at(0))?
     assert RegionFixture.blocker_failed_construct(generic_env, mut generic_state, RegionFixture.named(0, [bad_arg]), .CopiedArgument) is .Some(.Malformed)
 }
+test "payload_can_leave caches closed rows across calls without poisoning cycles or breaking depth 64" {
+    let at = fx_at(0)
+    // 0: Leaf { u64 }, 1: Mid { Leaf, buf<Leaf> }, 2: BadA { BadB, [u8] }, 3: BadB { BadA },
+    // 4: CycA { CycB }, 5: CycB { CycA }.
+    let sigs: Vec<blood.Sig> = [
+        RegionFixture.record(0, [.Int { signed: false, bits: 64 }], [RegionFixture.field("x", 0)]),
+        RegionFixture.record(1, [RegionFixture.named(0, []), .Buf(blood.Ordinal.of(0))], [RegionFixture.field("a", 0), RegionFixture.field("b", 1)]),
+        RegionFixture.record(2, [RegionFixture.named(0, []), .Int { signed: false, bits: 8 }, .Slice(blood.Ordinal.of(1))], [RegionFixture.field("b", 0), RegionFixture.field("s", 2)]),
+        RegionFixture.record(3, [RegionFixture.named(0, [])], [RegionFixture.field("a", 0)]),
+        RegionFixture.record(4, [RegionFixture.named(0, [])], [RegionFixture.field("b", 0)]),
+        RegionFixture.record(5, [RegionFixture.named(0, [])], [RegionFixture.field("a", 0)]),
+    ]
+    let edges: Vec<Vec<Option<u32>>> = [[], [.Some(0)], [.Some(3)], [.Some(2)], [.Some(5)], [.Some(4)]]
+    let env = Env {
+        d: fx_def([], [], []),
+        sigs: blood.Sigs { slot: [0, 1, 2, 3, 4, 5], defs: [fx_hash(9500 + i) for i in 0..6], sigs, edges },
+        own: fx_sig([], .Test { params: [] }),
+    }
+    let s = fx_state(env)
+    let t_mid = ty(mut s, RegionFixture.named(1, []), at)?
+    let t_bada = ty(mut s, RegionFixture.named(2, []), at)?
+    let t_badb = ty(mut s, RegionFixture.named(3, []), at)?
+    let t_cyca = ty(mut s, RegionFixture.named(4, []), at)?
+
+    // Zero-arg in-frame walk skips s.b.g.types interning and caches exact acyclic heights.
+    let before = s.b.g.types.nodes.len()
+    let w = RegionWalk { at, shapes: BlockerContext { rule: .NoReferences, at } }
+    assert region_payload(env, mut s, t_mid, mut w)? is .Some(_)
+    assert s.b.g.types.nodes.len() == before
+    assert region_cache_get(s, 1) is .Some(h0) && h0.height == 0 && h0.cycle is .Acyclic
+    assert region_cache_get(s, 2) is .Some(h1) && h1.height == 1 && h1.cycle is .Acyclic
+    assert payload_can_leave(env, mut s, t_mid, at)?
+
+    // Failing mutual cycle BadA <-> BadB must not cache BadB.
+    assert !payload_can_leave(env, mut s, t_bada, at)?
+    assert region_cache_get(s, 3) is .None && region_cache_get(s, 4) is .None
+    assert !payload_can_leave(env, mut s, t_badb, at)?
+
+    // Closed cycle CycA <-> CycB caches CycA as Cyclic (height 1) and leaves open CycB uncached.
+    assert payload_can_leave(env, mut s, t_cyca, at)?
+    assert region_cache_get(s, 5) is .Some(hc) && hc.height == 1 && hc.cycle is .Cyclic
+    assert region_cache_get(s, 6) is .None
+
+    // Warm cached acyclic row still rejects at depth 65 (chain of 64 passes, 65 fails .Region).
+    let ds: Vec<blood.Sig> = [RegionFixture.record(100, [], [])]
+    let de: Vec<Vec<Option<u32>>> = [[]]
+    for i in 0..64 {
+        ds.push(RegionFixture.record(101 + i, [RegionFixture.named(0, [])], [RegionFixture.field("n", 0)]))
+        de.push([.Some(i.to_u32())])
+    }
+    let denv = Env {
+        d: fx_def([], [], []),
+        sigs: blood.Sigs { slot: [i.to_u32() for i in 0..65], defs: [fx_hash(9600 + i) for i in 0..65], sigs: ds, edges: de },
+        own: fx_sig([], .Test { params: [] }),
+    }
+    let dst = fx_state(denv)
+    let t_leaf = ty(mut dst, RegionFixture.named(0, []), at)?
+    let t_ok = ty(mut dst, RegionFixture.named(63, []), at)?
+    let t_over = ty(mut dst, RegionFixture.named(64, []), at)?
+    assert payload_can_leave(denv, mut dst, t_leaf, at)?
+    assert payload_can_leave(denv, mut dst, t_ok, at)?
+    assert try { let _ = payload_can_leave(denv, mut dst, t_over, at)?; false } catch {
+        blood.Unsupported { feature, .. } => feature is .Construct { what: .Region }
+    }
+}
