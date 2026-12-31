@@ -5096,3 +5096,62 @@ test "buf_flush_class clears class head before scrub check traps" {
         assert cache_head(scratch, 2) == 0
     }
 }
+
+test "rt_sanitize_tls_flags preserves thread state and replaces sanitizer bits" {
+    let keep = (CACHE_COUNT_MASK ^ CACHE_PROF_SITES_ON)
+        | TLS_FLAG_UNWIND_LOCKS_MASK
+        | TLS_FLAG_PREEMPT_ACTIVE
+        | PROF_TLS_ACTIVE
+        | DEDICATED_THREAD_BIT
+    let stale = CACHE_GUARD_ON
+        | CACHE_SCRUB_ON
+        | CACHE_NOCACHE_ON
+        | CACHE_PROF_SITES_ON
+        | CACHE_PROF_LIVE_ON
+    let app_flags = rt_sanitize_tls_flags(keep | stale, CACHE_SAN_INIT, 0)
+    assert app_flags == (keep | CACHE_SAN_INIT)
+    assert (app_flags & stale) == 0
+    let full_san = CACHE_SAN_INIT | CACHE_SCRUB_ON
+    let full_prof = CACHE_PROF_SITES_ON | CACHE_PROF_LIVE_ON
+    assert rt_sanitize_tls_flags(keep | stale, full_san, full_prof)
+        == (keep | full_san | full_prof)
+}
+
+test "rt_sanitize_publish_apple_app latches once and propagates ASan bits" {
+    let latch = rt_host_alloc_aligned(16, 16)
+    assert latch != 0
+    defer rt_host_free(latch)
+    let asan = CACHE_NOCACHE_ON | SAN_LATCH_ASAN.to_u64()
+
+    std.rt.atomic_store_at<u32>(latch, 0, .Release)
+    let plain_want = CACHE_SAN_INIT.to_u32() | SAN_LATCH_MT
+    let (plain_san, plain_won) = rt_sanitize_publish_apple_app(latch, 0)
+    assert plain_san == CACHE_SAN_INIT
+    assert plain_won
+    assert std.rt.atomic_load_at<u32>(latch, .Acquire) == plain_want
+
+    let (repeat_plain, repeat_plain_won) = rt_sanitize_publish_apple_app(latch, asan)
+    assert repeat_plain == CACHE_SAN_INIT
+    assert !repeat_plain_won
+    assert std.rt.atomic_load_at<u32>(latch, .Acquire) == plain_want
+
+    std.rt.atomic_store_at<u32>(latch, 0, .Release)
+    let asan_want = plain_want | CACHE_NOCACHE_ON.to_u32() | SAN_LATCH_ASAN
+    let (asan_san, asan_won) = rt_sanitize_publish_apple_app(latch, asan)
+    assert asan_san == (CACHE_SAN_INIT | CACHE_NOCACHE_ON)
+    assert asan_won
+    assert (asan_san & SAN_LATCH_ASAN.to_u64()) == 0
+    assert std.rt.atomic_load_at<u32>(latch, .Acquire) == asan_want
+
+    let (repeat_asan, repeat_asan_won) = rt_sanitize_publish_apple_app(latch, 0)
+    assert repeat_asan == (CACHE_SAN_INIT | CACHE_NOCACHE_ON)
+    assert !repeat_asan_won
+    assert std.rt.atomic_load_at<u32>(latch, .Acquire) == asan_want
+
+    std.rt.atomic_store_at<u32>(latch, 0, .Release)
+    let junk = CACHE_GUARD_ON | CACHE_SCRUB_ON | CACHE_NOCACHE_ON
+    let (junk_san, junk_won) = rt_sanitize_publish_apple_app(latch, junk)
+    assert (junk_san & (CACHE_GUARD_ON | CACHE_SCRUB_ON)) == 0
+    assert junk_won
+    assert junk_san == (CACHE_SAN_INIT | CACHE_NOCACHE_ON)
+}
