@@ -803,9 +803,10 @@ priv fn pkg_table(found: Vec<PkgFound>, vouched: bool, root: Option<PackageManif
 }
 
 /// Sorted, deduplicated `(owner, dep)` edges where a local package grants `allow_ffi: true` on a
-/// direct `manifest.test_deps` entry targeting a `User` package with FFI authority or an `ffi`
-/// block (or its own `allow_ffi_deps`). Kept out of `PkgMeta.allow_ffi_deps` so `test_deps` never
-/// widens ordinary non-test `provide`/`needs` authority.
+/// direct `manifest.test_deps` entry targeting a `User` package that has (directly or transitively
+/// across ordinary `allow_ffi: true` `deps`) FFI authority, an `ffi` block, or `allow_ffi_deps`.
+/// Kept out of `PkgMeta.allow_ffi_deps` so `test_deps` never widens ordinary non-test
+/// `provide`/`needs` authority.
 priv fn pkg_allow_ffi_test_deps(found: Vec<PkgFound>, pkgs: Vec<blood.PkgMeta>) -> Vec<(blood.PackageId, blood.PackageId)> {
     let edges: Vec<(blood.PackageId, blood.PackageId)> = []
     for r in 0..found.len() {
@@ -816,9 +817,18 @@ priv fn pkg_allow_ffi_test_deps(found: Vec<PkgFound>, pkgs: Vec<blood.PkgMeta>) 
             if j >= pkgs.len() || j == r { continue }
             let dep = pkgs[j]
             if !(dep.trust is blood.PackageTrust.User) { continue }
-            let has_ffi = pkg_dep_ffi_eligible(pkgs, r, j)
-                || found[j].manifest.ffi is Option.Some
-                || dep.allow_ffi_deps.len() > 0u64
+            // A pure wrapper reachable only via `test_deps` is absent from ordinary reachability,
+            // so walk its transitive ordinary `allow_ffi: true` `deps` rather than reading only
+            // `dep.allow_ffi_deps`.
+            let has_ffi = for k in pkg_ffi_reachable_order_with(found, [j], [], false) {
+                if k < pkgs.len() && k != r && pkgs[k].trust is blood.PackageTrust.User
+                    && (pkg_dep_ffi_eligible(pkgs, r, k)
+                        || found[k].manifest.ffi is Option.Some
+                        || pkgs[k].allow_ffi_deps.len() > 0u64)
+                {
+                    break true
+                }
+            } else { false }
             if !has_ffi { continue }
             let pair = (pkgs[r].id, dep.id)
             if !edges.contains(pair) { edges.push(pair) }

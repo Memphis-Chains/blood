@@ -626,9 +626,14 @@ fn k2_cc_digest_with(path: str, write_memo: bool) -> Option<blood.Hash> needs { 
     if !(std.sys.stat_meta(st).kind is .File) || gen.len == 0 { return .None }
     let path_bytes = std.bytes.of_str(path)
     let memo_name = blood.digest(K2_VERDICT_CC_MEMO_DOMAIN, path_bytes.view_of()).hex()
-    let memo_dir = "${blood.drive_core.toolchain_cache_dir()}/$VERDICT_CC_MEMO_LEAF"
-    let memo_path = "$memo_dir/$memo_name"
-    let reusable = k2_cc_generation_reusable(gen)
+    let tc_dir = if write_memo {
+        blood.drive_core.toolchain_cache_dir()
+    } else {
+        blood.drive_core.resolve_cache_dir_readonly([blood.drive_core.TOOLCHAIN_CACHE_LEAF]) ?? ""
+    }
+    let memo_dir = if tc_dir == "" { "" } else { "$tc_dir/$VERDICT_CC_MEMO_LEAF" }
+    let memo_path = if memo_dir == "" { "" } else { "$memo_dir/$memo_name" }
+    let reusable = memo_dir != "" && k2_cc_generation_reusable(gen)
     if reusable {
         let hit: Option<K2CcMemo> = provide { std.sys.SystemFs } {
             if k2_reach_bytes_read(memo_path, K2_VERDICT_FILE_LIMIT) is .Some(raw) {
@@ -861,12 +866,13 @@ priv fn verdict_context_in(
     }
     bind.Pack.pack(cc_digest, mut out.items)
     bind.Pack.pack(driver_kind, mut out.items)
+    let memo_access: blood.emit.HostCacheAccess = if opts.write_memo { .ReadWrite } else { .ReadOnly }
     if is_portable {
         // Reuse the actual emission toolchain identity (covers `BLOOD_TEST_CC` and
         // `BLOOD_RELEASE_CC`, installed libLLVM bytes + recipe, verified default clang config,
         // LTO/PGO, CPU override, and effective flags, without host-local `cc_path`).
         let .Some(cc_info) = (try blood.emit.emit_cc_digest_for_build(
-            cc, target, purpose, .Executable, p.sanitizer, blood.drive_core.BuildKnobs {},
+            cc, target, purpose, .Executable, p.sanitizer, blood.drive_core.BuildKnobs {}, memo_access,
         )).ok() else { return .None }
         if !(cc_info.trust is .Verified) { return .None }
         // `observe_elf_linker` probes only the canonical target triple; decline when
@@ -895,7 +901,6 @@ priv fn verdict_context_in(
     // content digest (including `COMPILER_PATH` shadowing), failing closed when unprovable.
     // `ld_flags` is `[]` here because this context is request-wide; packages with native link
     // inputs carry their own per-package proof.
-    let memo_access: blood.emit.HostCacheAccess = if opts.write_memo { .ReadWrite } else { .ReadOnly }
     let elf_linker: Option<ObservedElfLinker> = if parsed_target.is_elf() {
         let .Some(ld) = observe_elf_linker(parsed_target, cc, memo_access) else { return .None }
         // `dev_x64_candidate` accepts every `X86_64Linux` target (including `musl`), while
@@ -2832,17 +2837,19 @@ priv fn portable_elf_needs_clang_rt(
     blood.drive_core.link_needs_clang_rt(.Executable, purpose, cc_knobs) || sanitizer.requires_clang_link()
 }
 
-/// Cross-machine portable verdict-key contexts computed for `blood test --list --portable-keys --json`.
+/// Cross-machine portable verdict-key contexts computed for `--portable-keys` and `--verdicts-in`/`--verdicts-out`.
 priv struct PortableKeyContext {
     priv portable_pure_ctx: blood.Hash
     priv portable_native_ctx: Option<blood.Hash>
+    priv formats: PortableFormatStamp = portable_format_stamp_current()
+    priv salt: str = ""
 }
 
 /// Host options for [[portable_key_ctx_for]].
-@derive(Copy)
 priv struct PortableKeyOptions {
     priv direct: bool
     priv write_memo: bool
+    priv salt: str = ""
 }
 
 priv fn portable_key_ctx_for(
@@ -2862,26 +2869,38 @@ priv fn portable_key_ctx_for(
     pp.push(p.sanitizer.code())
     let portable_pure_ctx = blood.digest(blood.PORTABLE_VERDICT_CTX_DOMAIN, pp.view_of())
     let portable_native_ctx = k2_verdict_context_with_hw(identity, port_lib, target, p, K2VerdictContextOpts { direct: opts.direct, write_memo: opts.write_memo, host_crypto_hw: hw, mode: .Portable })
-    PortableKeyContext { portable_pure_ctx, portable_native_ctx }
+    PortableKeyContext {
+        portable_pure_ctx,
+        portable_native_ctx,
+        formats: portable_format_stamp_current(),
+        salt: opts.salt.clone(),
+    }
 }
 
 priv fn portable_key_encode(
     context: blood.Hash,
+    formats: PortableFormatStamp,
+    salt: str,
     def_name: blood_core.DefName,
     t: blood.runner.SelectedTest,
+    target_abi: Option<blood.emit.ObjTargetAbi>,
     engine: blood.runner.TestEngine,
-    is_native: bool,
+    lane: PortableKeyLane,
 ) -> blood.Hash {
+    let is_native = lane is .Native
     let out: Vec<u8> = []
     out.push(if is_native { 1u8 } else { 0u8 })
+    bind.Pack.pack(salt, mut out.items)
+    bind.Pack.pack(formats, mut out.items)
     bind.Pack.pack(context, mut out.items)
     // Replaces store-local `DefId` and `TestConeSpec.test_def: Lineage`.
     bind.Pack.pack(def_name.pkg, mut out.items)
     bind.Pack.pack(def_name.ns, mut out.items)
     bind.Pack.pack(def_name.label, mut out.items)
     bind.Pack.pack(t.name, mut out.items)
-    // Always include target, even for Pure VM tests.
+    // Always include target and resolved ABI/endianness/format/env, even for Pure VM tests.
     bind.Pack.pack(t.target, mut out.items)
+    bind.Pack.pack(target_abi, mut out.items)
     // Every field of `TestConeSpec` except `test_def: Lineage`.
     let blood.query.TestConeSpec { test_def: _, purity, cone_obj_digest, tier, target: cone_target, native } = t.cone
     bind.Pack.pack(purity, mut out.items)
@@ -2912,6 +2931,7 @@ priv fn portable_clear_keys(mut c: K2Choice, reason: str) {
     c.eligible = false
     c.key_reason = reason.clone()
     c.portable_key = ""
+    c.portable_hash = .None
 }
 
 priv fn portable_assign_engine_keys(
@@ -2922,27 +2942,30 @@ priv fn portable_assign_engine_keys(
     mut c: K2Choice,
 ) {
     c.portable_key = ""
+    c.portable_hash = .None
     let engine = t.engine
     if !(engine is .Vm | .Native | .Release) {
         portable_clear_keys(mut c, "engine")
         return
     }
+    let target_abi = blood.emit.emit_obj_target_abi(t.target)
     // `Auto`-routed pure VM tests that may cut over to native bind `portable_native_ctx` so the
     // key stays sound whether the run finishes on the VM or cuts over to native.
     let is_pure_vm = !t.effective_release() && !blood.runner.may_cutover_native(t, policy) && verdict_is_pure_with(t, engine, true)
-    if is_pure_vm {
-        c.eligible = true
-        c.key_reason = "ok"
-        c.portable_key = portable_key_encode(ctx.portable_pure_ctx, dn, t, engine, false).hex()
-        return
+    let (key_ctx, lane): (blood.Hash, PortableKeyLane) = if is_pure_vm {
+        (ctx.portable_pure_ctx, .PureVm)
+    } else {
+        let .Some(pnc) = ctx.portable_native_ctx else {
+            portable_clear_keys(mut c, "no_native_ctx")
+            return
+        }
+        (pnc, .Native)
     }
-    let .Some(pnc) = ctx.portable_native_ctx else {
-        portable_clear_keys(mut c, "no_native_ctx")
-        return
-    }
+    let key = portable_key_encode(key_ctx, ctx.formats, ctx.salt, dn, t, target_abi, engine, lane)
     c.eligible = true
     c.key_reason = "ok"
-    c.portable_key = portable_key_encode(pnc, dn, t, engine, true).hex()
+    c.portable_hash = .Some(key)
+    c.portable_key = key.hex()
 }
 
 priv fn fill_portable_choice_keys(
@@ -2957,6 +2980,8 @@ priv fn fill_portable_choice_keys(
 ) needs { std.os.Libc } {
     let .Some(ctx) = h.portable_keys.clone() else { return }
     c.portable_key = ""
+    c.portable_hash = .None
+    c.portable_expected_pass = false
     c.eligible = false
     let ffi_state = portable_pkg_allows_ffi(h, path)
     let allow_ffi = match ffi_state { .Some(v) => v, .None => true }
