@@ -77,9 +77,20 @@ priv fn url_validate_form_part_at(
     }
 }
 
+/// Offsets of one `&`-delimited query field plus the first `%`/`+` hit in its key and value.
+@derive(Copy)
+priv struct UrlParamSpan {
+    priv start: u64,
+    priv eq: u64,
+    priv amp: u64,
+    priv khit: u64,
+    priv vhit: u64,
+}
+
+/// Builds the span of a field of length `span` (`1..=31`) from the SIMD `=` and `%`/`+` masks.
 @inline(always)
 @overflow(wrap)
-priv fn url_param_masks(bs: [u8], start: u64, span: u64, me_all: u32, mx_all: u32) -> std.url.Param fails { std.Malformed } {
+priv fn url_param_span_masks(start: u64, span: u64, me_all: u32, mx_all: u32) -> UrlParamSpan {
     let amp: u64 = start + span
     let smask: u32 = (1u32 << span.to_u32()) - 1u32
     let me: u32 = me_all & smask
@@ -87,17 +98,60 @@ priv fn url_param_masks(bs: [u8], start: u64, span: u64, me_all: u32, mx_all: u3
     let klen: u64 = if me != 0u32 { me.trailing_zeros().to_u64() } else { span }
     let eq: u64 = start + klen
     let kmx: u32 = if klen == 0u64 { 0u32 } else { mx & ((1u32 << klen.to_u32()) - 1u32) }
-    let key: str = if kmx == 0u32 { url_part(bs, start, eq) } else {
-        url_decode_form_part_at(bs, start, eq, kmx.trailing_zeros().to_u64())?
-    }
-    let value: str = if eq + 1u64 < amp {
-        let vs: u64 = eq + 1u64
+    let khit: u64 = if kmx == 0u32 { klen } else { kmx.trailing_zeros().to_u64() }
+    let vhit: u64 = if eq + 1u64 < amp {
         let vmx: u32 = mx >> (klen + 1u64).to_u32()
-        if vmx == 0u32 { url_part(bs, vs, amp) } else {
-            url_decode_form_part_at(bs, vs, amp, vmx.trailing_zeros().to_u64())?
+        if vmx == 0u32 { amp - (eq + 1u64) } else { vmx.trailing_zeros().to_u64() }
+    } else { 0u64 }
+    UrlParamSpan { start, eq, amp, khit, vhit }
+}
+
+/// The next non-empty `&`-delimited field of `bs` at or after `at`, advancing `at` past it.
+@inline
+@overflow(wrap)
+priv fn url_next_param_span(bs: [u8], mut at: u64) -> Option<UrlParamSpan> {
+    let n: u64 = bs.len
+    loop {
+        if at >= n {
+            if at == n { at = n + 1u64 }
+            return .None
         }
-    } else { "" }
-    std.url.Param { key, value }
+        let start: u64 = at
+        let rem: u64 = n - start
+        let scan_from: u64 = start
+        if rem >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, start)
+            let ma: u32 = (v == '&').bitmask()
+            if ma != 0u32 {
+                let span: u64 = ma.trailing_zeros().to_u64()
+                at = start + span + 1u64
+                if span == 0u64 { continue }
+                return .Some(url_param_span_masks(start, span, (v == '=').bitmask(), ((v == '%') | (v == '+')).bitmask()))
+            }
+            scan_from = start + 32u64
+        } else if rem >= 16u64 {
+            let v: simd<u8, 16> = std.simd.u8x16.load(bs, start)
+            let ma: u32 = (v == '&').bitmask()
+            if ma != 0u32 {
+                let span: u64 = ma.trailing_zeros().to_u64()
+                at = start + span + 1u64
+                if span == 0u64 { continue }
+                return .Some(url_param_span_masks(start, span, (v == '=').bitmask(), ((v == '%') | (v == '+')).bitmask()))
+            }
+            scan_from = start + 16u64
+        }
+        let amp: u64 = url_find1(bs, scan_from, n, '&')
+        at = amp + 1u64
+        if amp == start { continue }
+        let eq: u64 = url_find1(bs, start, amp, '=')
+        let ksub: [u8] = bs[start..eq]
+        let khit: u64 = url_find2(ksub, 0u64, ksub.len, '%', '+')
+        let vhit: u64 = if eq + 1u64 < amp {
+            let vsub: [u8] = bs[eq + 1u64..amp]
+            url_find2(vsub, 0u64, vsub.len, '%', '+')
+        } else { 0u64 }
+        return .Some(UrlParamSpan { start, eq, amp, khit, vhit })
+    }
 }
 
 /// The next `key=value` field of `query` (the text after a `?` or a form body's bytes), its key
@@ -113,54 +167,17 @@ pub fn std.url.next_param(query: str, mut at: u64) -> std.url.Param fails { NotF
         // `view str` selects a zero-copy boundary check (later steps only advance past ASCII '&').
         let _: view str = query[at..]
     }
-    loop {
-        if at >= n {
-            if at == n { at = n + 1u64 }
-            fail NotFound {}
-        }
-        let start: u64 = at
-        let rem: u64 = n - start
-        let scan_from: u64 = start
-        if rem >= 32u64 {
-            let v: simd<u8, 32> = std.simd.u8x32.load(bs, start)
-            let ma: u32 = (v == '&').bitmask()
-            if ma != 0u32 {
-                let span: u64 = ma.trailing_zeros().to_u64()
-                at = start + span + 1u64
-                if span == 0u64 { continue }
-                break url_param_masks(bs, start, span, (v == '=').bitmask(), ((v == '%') | (v == '+')).bitmask())?
-            }
-            scan_from = start + 32u64
-        } else if rem >= 16u64 {
-            let v: simd<u8, 16> = std.simd.u8x16.load(bs, start)
-            let ma: u32 = (v == '&').bitmask()
-            if ma != 0u32 {
-                let span: u64 = ma.trailing_zeros().to_u64()
-                at = start + span + 1u64
-                if span == 0u64 { continue }
-                break url_param_masks(bs, start, span, (v == '=').bitmask(), ((v == '%') | (v == '+')).bitmask())?
-            }
-            scan_from = start + 16u64
-        }
-        let amp: u64 = url_find1(bs, scan_from, n, '&')
-        at = amp + 1u64
-        if amp == start { continue }
-        let eq: u64 = url_find1(bs, start, amp, '=')
-        let ksub: [u8] = bs[start..eq]
-        let khit: u64 = url_find2(ksub, 0u64, ksub.len, '%', '+')
-        let key: str = if khit == ksub.len { url_part(bs, start, eq) } else {
-            url_decode_form_part_at(bs, start, eq, khit)?
-        }
-        let value: str = if eq + 1u64 < amp {
-            let vs: u64 = eq + 1u64
-            let vsub: [u8] = bs[vs..amp]
-            let vhit: u64 = url_find2(vsub, 0u64, vsub.len, '%', '+')
-            if vhit == vsub.len { url_part(bs, vs, amp) } else {
-                url_decode_form_part_at(bs, vs, amp, vhit)?
-            }
-        } else { "" }
-        break std.url.Param { key, value }
+    let .Some(sp) = url_next_param_span(bs, mut at) else { fail NotFound {} }
+    let key: str = if sp.khit == sp.eq - sp.start { url_part(bs, sp.start, sp.eq) } else {
+        url_decode_form_part_at(bs, sp.start, sp.eq, sp.khit)?
     }
+    let value: str = if sp.eq + 1u64 < sp.amp {
+        let vs: u64 = sp.eq + 1u64
+        if sp.vhit == sp.amp - vs { url_part(bs, vs, sp.amp) } else {
+            url_decode_form_part_at(bs, vs, sp.amp, sp.vhit)?
+        }
+    } else { "" }
+    std.url.Param { key, value }
 }
 
 @inline

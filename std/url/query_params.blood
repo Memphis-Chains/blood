@@ -37,6 +37,37 @@ pub fn std.url.QueryParams.parse(query: str) -> std.url.QueryParams fails { std.
     std.url.QueryParams { items }
 }
 
+/// Parses `query` into decoded entries in order without failing on malformed escapes or invalid
+/// UTF-8, matching WHATWG `application/x-www-form-urlencoded` decoding.
+///
+/// Uses the same splitting rules as [[std.url.QueryParams.parse]] (strips at most one leading
+/// `'?'`, keeps any `#fragment`, skips empty `'&'`-separated fields, splits on the first `'='`,
+/// and decodes `'+'` as a space). Stray or malformed `%` escapes stay verbatim and ill-formed
+/// UTF-8 byte sequences become `U+FFFD` via [[std.enc.push_percent_decode_form_lossy]].
+pub fn std.url.QueryParams.parse_lossy(query: str) -> std.url.QueryParams {
+    let items: Vec<std.url.Param> = []
+    let bs: [u8] = query
+    let at: u64 = if query.starts_with("?") { 1 } else { 0 }
+    loop {
+        let .Some(sp) = url_next_param_span(bs, mut at) else { break }
+        let key: str = if sp.khit == sp.eq - sp.start { url_part(bs, sp.start, sp.eq) } else {
+            let out = ""
+            std.enc.push_percent_decode_form_lossy(mut out, query[sp.start..sp.eq])
+            out
+        }
+        let value: str = if sp.eq + 1u64 < sp.amp {
+            let vs: u64 = sp.eq + 1u64
+            if sp.vhit == sp.amp - vs { url_part(bs, vs, sp.amp) } else {
+                let out = ""
+                std.enc.push_percent_decode_form_lossy(mut out, query[vs..sp.amp])
+                out
+            }
+        } else { "" }
+        items.push(std.url.Param { key, value })
+    }
+    std.url.QueryParams { items }
+}
+
 /// Number of entries, counting duplicate keys separately.
 @inline
 pub fn std.url.QueryParams.len(p: std.url.QueryParams) -> u64 {

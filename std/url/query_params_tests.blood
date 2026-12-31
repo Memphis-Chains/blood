@@ -37,6 +37,12 @@ priv fn get_no_alloc(p: std.url.QueryParams, key: str) -> Option<view str> from 
     p.get(key)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn parse_lossy_empty_no_alloc() {
+    assert std.url.QueryParams.parse_lossy("").is_empty()
+    assert std.url.QueryParams.parse_lossy("?").is_empty()
+    assert std.url.QueryParams.parse_lossy("&&&").is_empty()
+}
 test "QueryParams supports new, Default, Eq, Show, and clone" {
     let empty = std.url.QueryParams.new()
     let def: std.url.QueryParams = std.Default.default()
@@ -298,4 +304,120 @@ test "QueryParams.to_str encodes Form and Percent and round-trips through parse"
 
     q.clear()
     assert q.to_str() == ""
+}
+test "QueryParams.parse_lossy matches parse on valid input and decodes malformed fields lossily" {
+    parse_lossy_empty_no_alloc()
+
+    let valid: [str] = [
+        "",
+        "?",
+        "&&&",
+        "??a=1",
+        "?a=1&b=2",
+        "&&a=1&&b=2&",
+        "flag&a=&=v&=&eq=1=2",
+        "a+b=c+d&k%201=x%2By%20z&w=caf%C3%A9&u=日本語",
+        "a=1#frag",
+        "?a=1#b=2&c=3",
+        "?é=1",
+    ]
+    for query in valid {
+        assert std.url.QueryParams.parse_lossy(query) == std.url.QueryParams.parse(query)?
+    }
+
+    assert_pairs(std.url.QueryParams.parse_lossy("??a=1"), [("?a", "1")])
+    assert_pairs(std.url.QueryParams.parse_lossy("a=1#frag"), [("a", "1#frag")])
+    assert_pairs(std.url.QueryParams.parse_lossy("flag&a=&=v&=&eq=1=2"), [
+        ("flag", ""),
+        ("a", ""),
+        ("", "v"),
+        ("", ""),
+        ("eq", "1=2"),
+    ])
+    assert_pairs(std.url.QueryParams.parse_lossy("?&&a=1&&b=2&"), [("a", "1"), ("b", "2")])
+
+    assert_pairs(std.url.QueryParams.parse_lossy("a=%ZZ"), [("a", "%ZZ")])
+    assert_pairs(std.url.QueryParams.parse_lossy("%ZZ=1"), [("%ZZ", "1")])
+    assert_pairs(std.url.QueryParams.parse_lossy("a=%2"), [("a", "%2")])
+    assert_pairs(std.url.QueryParams.parse_lossy("a=%"), [("a", "%")])
+    assert_pairs(std.url.QueryParams.parse_lossy("%%41%"), [("%A%", "")])
+    assert_pairs(std.url.QueryParams.parse_lossy("a+b=c+d&p=%2B"), [("a b", "c d"), ("p", "+")])
+
+    assert_pairs(std.url.QueryParams.parse_lossy("a=%FF"), [("a", "\u{FFFD}")])
+    assert_pairs(std.url.QueryParams.parse_lossy("a=%C3"), [("a", "\u{FFFD}")])
+    assert_pairs(std.url.QueryParams.parse_lossy("a=%C3é"), [("a", "\u{FFFD}é")])
+    assert_pairs(std.url.QueryParams.parse_lossy("a=%E2%82"), [("a", "\u{FFFD}")])
+    assert_pairs(std.url.QueryParams.parse_lossy("a=%E2%82%AC"), [("a", "€")])
+    assert_pairs(std.url.QueryParams.parse_lossy("a=%EF%BB%BFx"), [("a", "\u{FEFF}x")])
+    assert_pairs(std.url.QueryParams.parse_lossy("%FF=%C3é"), [("\u{FFFD}", "\u{FFFD}é")])
+
+    let decoded = std.url.QueryParams.parse_lossy("a=%C3é&b=%E2%82%AC")
+    assert view_eq(get_no_alloc(decoded, "a"), "\u{FFFD}é")
+    assert view_eq(get_no_alloc(decoded, "b"), "€")
+
+    let stray = std.url.QueryParams.parse_lossy("a=%ZZ&b=%FF")
+    assert stray.to_str(.Form) == "a=%25ZZ&b=%EF%BF%BD"
+
+    // 16-byte SIMD path: '&' in the first 16 bytes of a 16..32-byte remaining query.
+    let simd16_key = "?&&x%201=1&pad=01234567"
+    assert std.url.QueryParams.parse_lossy(simd16_key) == std.url.QueryParams.parse(simd16_key)?
+    assert_pairs(std.url.QueryParams.parse_lossy(simd16_key), [("x 1", "1"), ("pad", "01234567")])
+    let simd16_val = "a=1&k=v%2Bw&pad=0123456"
+    assert std.url.QueryParams.parse_lossy(simd16_val) == std.url.QueryParams.parse(simd16_val)?
+    assert_pairs(std.url.QueryParams.parse_lossy(simd16_val), [("a", "1"), ("k", "v+w"), ("pad", "0123456")])
+
+    // 32-byte SIMD path: '&' in the first 32 bytes of a >= 32-byte remaining query.
+    let simd32_key = "?&&k%201=1&pad=0123456789012345678901234"
+    assert std.url.QueryParams.parse_lossy(simd32_key) == std.url.QueryParams.parse(simd32_key)?
+    assert_pairs(std.url.QueryParams.parse_lossy(simd32_key), [("k 1", "1"), ("pad", "0123456789012345678901234")])
+    let simd32_val = "a=1&k=v%2Bw&pad=012345678901234567890123"
+    assert std.url.QueryParams.parse_lossy(simd32_val) == std.url.QueryParams.parse(simd32_val)?
+    assert_pairs(std.url.QueryParams.parse_lossy(simd32_val), [("a", "1"), ("k", "v+w"), ("pad", "012345678901234567890123")])
+
+    // Scalar fallback for long fields (no '&' in the first 32 bytes), > 48B and > 70B values.
+    let pad32 = std.text.repeat("x", 32)
+    let pad46 = std.text.repeat("v", 46)
+    let pad69 = std.text.repeat("w", 69)
+    let pad70 = std.text.repeat("x", 70)
+
+    let scalar_valid = "?é=${pad32}%20${pad70}"
+    assert std.url.QueryParams.parse_lossy(scalar_valid) == std.url.QueryParams.parse(scalar_valid)?
+    let scalar_bad = "?a=1&é=%20${pad32}${pad32}0123456789%FF"
+    let scalar_params = std.url.QueryParams.parse_lossy(scalar_bad)
+    let scalar_want = " "
+    scalar_want.push(pad32)
+    scalar_want.push(pad32)
+    scalar_want.push("0123456789")
+    scalar_want.push("\u{FFFD}")
+    assert_pairs(scalar_params, [("a", "1"), ("é", scalar_want)])
+
+    let value49 = "${pad46}%21"
+    let q49 = "a=${value49}"
+    let p49 = std.url.QueryParams.parse_lossy(q49)
+    assert p49 == std.url.QueryParams.parse(q49)?
+    let want49 = std.text.repeat("v", 46)
+    want49.push("!")
+    assert view_eq(get_no_alloc(p49, "a"), want49)
+
+    let value72 = "${pad69}%FF"
+    let q72 = "a=${value72}"
+    let p72 = std.url.QueryParams.parse_lossy(q72)
+    let want72 = std.text.repeat("w", 69)
+    want72.push("\u{FFFD}")
+    assert view_eq(get_no_alloc(p72, "a"), want72)
+
+    let long_key_input = "${pad70}%21"
+    let long_key_query = "${long_key_input}=1"
+    let long_key_params = std.url.QueryParams.parse_lossy(long_key_query)
+    assert long_key_params == std.url.QueryParams.parse(long_key_query)?
+    let long_key_want = std.text.repeat("x", 70)
+    long_key_want.push("!")
+    assert view_eq(get_no_alloc(long_key_params, long_key_want), "1")
+
+    let bad_key_input = "${pad70}%ZZ"
+    let bad_key_query = "${bad_key_input}=1"
+    let bad_key_params = std.url.QueryParams.parse_lossy(bad_key_query)
+    let bad_key_want = std.text.repeat("x", 70)
+    bad_key_want.push("%ZZ")
+    assert view_eq(get_no_alloc(bad_key_params, bad_key_want), "1")
 }
