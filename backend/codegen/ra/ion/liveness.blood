@@ -494,6 +494,7 @@ priv struct IonInstScan {
     has_clob: bool,
     has_fixed: bool,
     has_reuse: bool,
+    kills_wide: bool,
 }
 
 // `live_in` is pre-seeded with upward-exposed uses before the postorder sweep,
@@ -1223,6 +1224,7 @@ priv fn ion_close_plain_def(
 @overflow(wrap)
 priv fn ion_close_inst_defs(
     iops: [Operand],
+    vreg_units: [u8],
     env: RegEnv,
     sc: IonInstScan,
     clob: PRegSet,
@@ -1258,9 +1260,15 @@ priv fn ion_close_inst_defs(
         let fc = if was_open { e.fconf } else { false }
         let cc = if was_open { e.call } else { false }
         if ilo && lo_dirty { ion_lo_apply(lo, op.vreg.id, mut cm, mut av, mut cc) }
-        if op.kind == .EarlyDef && sc.has_clob {
-            cm = cm.union(clob)
-            if sc.is_call { cc = true }
+        if op.kind == .EarlyDef {
+            if sc.has_clob {
+                cm = cm.union(clob)
+                if sc.is_call { cc = true }
+            }
+            if sc.kills_wide && vreg_units[vi] > 1 {
+                cm = cm.union(env.low64_preserved)
+                cc = true
+            }
         }
         if sc.has_fixed {
             let op_is_fixed = false
@@ -1418,6 +1426,43 @@ priv fn ion_mark_open_across_inst(
         }
     }
     if keep < n_local { list.truncate(keep) }
+}
+
+@overflow(wrap)
+priv fn ion_mark_open_wide(
+    list: [u32],
+    vreg_units: [u8],
+    low64: PRegSet,
+    mut ent_s: [IonOpenEntry],
+) {
+    for wv in list {
+        let wi = wv.to_u64()
+        if ent_s[wi].end + 1 > 1 && vreg_units[wi] > 1 {
+            ent_s[wi].clob.lo = ent_s[wi].clob.lo | low64.lo
+            ent_s[wi].clob.hi = ent_s[wi].clob.hi | low64.hi
+        }
+    }
+}
+
+// Mark wide live-out ranges in `lrs[ls..le]` that start at or before the last
+// wide-killing call's use point `last_wide_up` (so normal defs at `up + 1` on
+// that call are excluded, while earlier defs, params, live-ins, and EarlyDefs
+// at `up` are included).
+priv fn ion_mark_liveout_wide(
+    ls: u64,
+    le: u64,
+    last_wide_up: u32,
+    vreg_units: [u8],
+    low64: PRegSet,
+    mut lrs: Vec<IonLr>,
+) {
+    if ls >= le { return }
+    let lrs_s: [IonLr] = lrs.slice_mut(0, le)
+    for li in ls..le {
+        if lrs_s[li].is_live_out && lrs_s[li].from <= last_wide_up && vreg_units[lrs_s[li].vreg.to_u64()] > 1 {
+            lrs_s[li].clobbers = lrs_s[li].clobbers.union(low64)
+        }
+    }
 }
 
 @inline(always)
@@ -1919,10 +1964,17 @@ priv fn ion_build_lrs_into(
 
     let clobbers = f.clobbers.view_of()
     let c0_empty = !clobbers.is_empty() && clobbers[0].is_empty()
-    let has_hi_preg = for c in clobbers {
-        if c.hi != 0 { break true }
+    let vreg_units = f.vreg_units.view_of()
+    let low64 = env.low64_preserved
+    let has_low64 = !low64.is_empty() && ra_has_wide_vreg(vreg_units)
+    let has_hi_preg = if has_low64 && low64.hi != 0 {
+        true
     } else {
-        false
+        for c in clobbers {
+            if c.hi != 0 { break true }
+        } else {
+            false
+        }
     }
     ion_reset_hints(mut hints, n_vregs)
     ion_reset_open_ranges(mut open, n_vregs)
@@ -1995,6 +2047,7 @@ priv fn ion_build_lrs_into(
         }
 
         // Walk block instructions backward.
+        let last_wide_up = NO_REG
         let cur_i = ie_.to_u64()
         let start_i = is_.to_u64()
         while cur_i > start_i {
@@ -2003,15 +2056,23 @@ priv fn ion_build_lrs_into(
             let os = inst.op_start.to_u64()
             let ol = inst.op_len.to_u64()
             let is_call = (inst.flags & RA_INST_CALL) != 0
+            let kills_wide = has_low64 && ra_call_kills_wide(inst.flags)
             let has_clob = (inst.clobber != 0 || !c0_empty) && !clobbers[inst.clobber.to_u64()].is_empty()
             if ol == 0 {
                 if is_call || has_clob {
                     let clob = if has_clob { clobbers[inst.clobber.to_u64()] } else { PRegSet.empty() }
+                    let up0 = (cur_i * 2).to_u32()
                     let sc0 = IonInstScan {
-                        cur_i, os, ol: 0, bw, up: (cur_i * 2).to_u32(), end_pt, b32, tier,
-                        is_call, has_clob, has_fixed: false, has_reuse: false,
+                        cur_i, os, ol: 0, bw, up: up0, end_pt, b32, tier,
+                        is_call, has_clob, has_fixed: false, has_reuse: false, kills_wide,
                     }
                     ion_mark_open_across_inst(operands, sc0, clob, lo_bits, mut open.list, mut ent_s, mut open.lo)
+                    if kills_wide {
+                        if last_wide_up == NO_REG { last_wide_up = up0 }
+                        if !open.list.is_empty() {
+                            ion_mark_open_wide(open.list.view_of(), vreg_units, low64, mut ent_s)
+                        }
+                    }
                 }
                 continue
             }
@@ -2055,13 +2116,19 @@ priv fn ion_build_lrs_into(
             let clob = if has_clob { clobbers[inst.clobber.to_u64()] } else { PRegSet.empty() }
             let sc = IonInstScan {
                 cur_i, os, ol, bw, up, end_pt, b32, tier,
-                is_call, has_clob, has_fixed, has_reuse,
+                is_call, has_clob, has_fixed, has_reuse, kills_wide,
             }
             if def_cnt > 1 || (def_cnt == 1 && has_fixed) {
-                ion_close_inst_defs(iops, env, sc, clob, lo_bits, mut open.lo, mut ent_s, mut dl_s, mut di_s, mut lrs)
+                ion_close_inst_defs(iops, vreg_units, env, sc, clob, lo_bits, mut open.lo, mut ent_s, mut dl_s, mut di_s, mut lrs)
             }
             if need_mark {
                 ion_mark_open_across_inst(operands, sc, clob, lo_bits, mut open.list, mut ent_s, mut open.lo)
+                if kills_wide {
+                    if last_wide_up == NO_REG { last_wide_up = up }
+                    if !open.list.is_empty() {
+                        ion_mark_open_wide(open.list.view_of(), vreg_units, low64, mut ent_s)
+                    }
+                }
             }
             if need_hints {
                 ion_open_inst_uses_and_hints(iops, vreg_class, env, sc, is_copy, lo_bits, mut ent_s, mut open, mut hints, mut affs)
@@ -2085,6 +2152,9 @@ priv fn ion_build_lrs_into(
         }
         bl_s[b] = li_start
         be_s[b] = lrs.len().to_u32()
+        if last_wide_up != NO_REG {
+            ion_mark_liveout_wide(bs_s[b].to_u64(), be_s[b].to_u64(), last_wide_up, vreg_units, low64, mut lrs)
+        }
     }
     }
 
@@ -2100,6 +2170,7 @@ priv fn ion_build_lrs_into(
         can_remat: move can_remat,
         max_u_u8,
         has_hi_preg,
+        has_low64,
     }
     (lrs, vmeta, affs)
 }

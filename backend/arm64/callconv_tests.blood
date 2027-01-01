@@ -414,7 +414,6 @@ test "arm64 callconv: caller keeps 128-bit vectors live across Cold and Internal
     let lf_opt = a64_cc_lower_one(m, 2, spec_ion)
     assert lf_opt is .Some(_)
     if lf_opt is .Some(lf) {
-        assert lf.has_vec128
         let all_fpr = call_clobbers_all_fpr()
         for i in 0..lf.ra.insts.len() {
             let ri = lf.ra.insts[i]
@@ -1935,6 +1934,66 @@ test "arm64 callconv: check_alloc rejects 2-unit Float in V8 across AAPCS64 call
     let full_flags = backend.codegen.RA_INST_CALL | backend.codegen.RA_INST_CALL_FULL_VEC
     assert a64_cc_check_v8_across_call(2, cold_call_clobbers(), full_flags, false)
     assert a64_cc_check_v8_across_call(2, internal_call_clobbers(), full_flags, false)
+}
+
+test "arm64 callconv: ordinary call keeps scalar F64 in D8..D15 while spilling F64x2" {
+    let m = backend.ir.Module.new("a64_cc_scalar_and_vec")
+    let esig = m.add_sig(backend.ir.Sig.simple(.C, [], []))
+    let eid = m.declare_func("ext_fn", esig, .Import, 0)
+    let csig = m.add_sig(backend.ir.Sig.simple(.C, [.F64, .F64x2, .Ptr], [.F64]))
+    let cid = m.declare_func("caller", csig, .External, 0)
+    let f = backend.ir.Func.new("caller", csig)
+    let b = f.add_block()
+    let s = f.add_param(b, .F64)
+    let v = f.add_param(b, .F64x2)
+    let p = f.add_param(b, .Ptr)
+    let _ = f.call(b, eid, [], [], 0)
+    let s1 = f.bin(b, .FAdd, .F64, s, s)
+    let _ = f.call(b, eid, [], [], 0)
+    let _ = f.store(b, p, v, 0, 0, 4)
+    let s2 = f.bin(b, .FAdd, .F64, s1, s)
+    let _ = f.ret1(b, s2)
+    m.define_func(cid, move f)
+
+    let spec_ion = a64_t_spec(.LinuxGnu, .Ion, true)
+    let lf_opt = a64_cc_lower_one(m, 1, spec_ion)
+    assert lf_opt is .Some(_)
+    if lf_opt is .Some(lf) {
+        let aapcs = aapcs_call_clobbers()
+        for i in 0..lf.ra.insts.len() {
+            let ri = lf.ra.insts[i]
+            if (ri.flags & backend.codegen.RA_INST_CALL) != 0 {
+                let cs = lf.ra.clobbers[ri.clobber.to_u64()]
+                assert cs == aapcs
+                assert !cs.has(fpr_preg(8))
+            }
+        }
+        let env = new_reg_env(spec_ion)
+        let rr = try backend.codegen.allocate(lf.ra, env, .Ion)
+        assert rr is .Ok(_)
+        if rr is .Ok(res) {
+            assert (try backend.codegen.check_alloc(lf.ra, env, res)) is .Ok(_)
+            let has_u1_fp_spill = false
+            let has_u2_fp_spill = false
+            for i in 0..res.before_edits.len() {
+                for e in res.before_edits[i].view_of() {
+                    if e.class == .Float && (e.from.is_stack() || e.to.is_stack()) {
+                        if e.units == 1 { has_u1_fp_spill = true }
+                        if e.units == 2 { has_u2_fp_spill = true }
+                    }
+                }
+                for e in res.after_edits[i].view_of() {
+                    if e.class == .Float && (e.from.is_stack() || e.to.is_stack()) {
+                        if e.units == 1 { has_u1_fp_spill = true }
+                        if e.units == 2 { has_u2_fp_spill = true }
+                    }
+                }
+            }
+            assert !has_u1_fp_spill
+            assert has_u2_fp_spill
+        }
+    }
+    assert a64_t_compile_all(m, 1)
 }
 
 priv fn a64_cc_assert_sig_unsupported(move sig: backend.ir.Sig) {

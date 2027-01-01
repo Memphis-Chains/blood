@@ -908,37 +908,152 @@ test "PassScratch.sync_cs invalidates across distinct AnalysisCache instances" {
     let ac2 = AnalysisCache.new()
 
     ps.sync_cs(mut ac1)
-    ps.cs.meta_valid = true
-    ps.cs.clean_valid = true
+    ac1.cs_cache.meta_valid = true
+    ac1.cs_cache.clean_valid = true
+    ac1.cs_cache.body.absent = true
+    ac1.cs_cache.ub.valid = true
+    ps.cs.cache.meta_valid = true
+    ps.cs.cache.clean_valid = true
     ps.cs.sc.body.absent = true
     ps.cs.sc.ub.valid = true
 
-    // Re-syncing the same unmodified cache keeps scratch metadata valid.
+    // Re-syncing the same unmodified cache keeps ac1's state and clears ephemeral scratch.
     ps.sync_cs(mut ac1)
-    assert ps.cs.meta_valid
-    assert ps.cs.clean_valid
-    assert ps.cs.sc.body.absent
-    assert ps.cs.sc.ub.valid
-
-    // A fresh AnalysisCache shares gen == 1 but must still invalidate.
-    ps.sync_cs(mut ac2)
-    assert !ps.cs.meta_valid
-    assert !ps.cs.clean_valid
+    assert ac1.cs_cache.meta_valid
+    assert ac1.cs_cache.clean_valid
+    assert ac1.cs_cache.body.absent
+    assert ac1.cs_cache.ub.valid
+    assert !ps.cs.cache.meta_valid
+    assert !ps.cs.cache.clean_valid
     assert !ps.cs.sc.body.absent
     assert !ps.cs.sc.ub.valid
 
-    // Switching back to the earlier AnalysisCache must also invalidate.
-    ps.cs.meta_valid = true
-    ps.cs.clean_valid = true
-    ps.sync_cs(mut ac1)
-    assert !ps.cs.meta_valid
-    assert !ps.cs.clean_valid
+    // A fresh AnalysisCache shares gen == 1 and never inherits ac1's cached state.
+    ps.cs.cache.meta_valid = true
+    ps.cs.cache.clean_valid = true
+    ps.sync_cs(mut ac2)
+    assert !ac2.cs_cache.meta_valid
+    assert !ac2.cs_cache.clean_valid
+    assert !ac2.cs_cache.body.absent
+    assert !ac2.cs_cache.ub.valid
+    assert !ps.cs.cache.meta_valid
+    assert !ps.cs.cache.clean_valid
 
-    // Resetting the active cache invalidates on the next sync.
-    ps.cs.meta_valid = true
-    ac1.reset_func()
+    // Switching back to ac1 keeps ac1 and ac2 independent and clears scratch.
+    ac2.cs_cache.meta_valid = true
+    ac2.cs_cache.clean_valid = true
+    ac1.invalidate_all()
     ps.sync_cs(mut ac1)
-    assert !ps.cs.meta_valid
+    assert !ac1.cs_cache.meta_valid
+    assert !ac1.cs_cache.clean_valid
+    assert ac2.cs_cache.meta_valid
+    assert ac2.cs_cache.clean_valid
+    assert !ps.cs.cache.meta_valid
+    assert !ps.cs.cache.clean_valid
+
+    // Resetting the active cache invalidates its owned SimplifyCache immediately.
+    ac1.cs_cache.meta_valid = true
+    ac1.cs_cache.clean_valid = true
+    ac1.reset_func()
+    assert !ac1.cs_cache.meta_valid
+    assert !ac1.cs_cache.clean_valid
+    ps.sync_cs(mut ac1)
+    assert !ac1.cs_cache.meta_valid
+    assert !ac1.cs_cache.clean_valid
+}
+
+test "swapping two independently synced PassScratch and AnalysisCache pairs does not leak state" {
+    let src = r#"
+module "cs_pair_swap"
+fn external @f_clean (i1, i64, i64, ptr) -> i64 {
+b0(v0: i1, v1: i64, v2: i64, v3: ptr):
+  v4: i1 = iconst 1
+  br_if v0, b1, b2
+b1():
+  store i64 [a=3] [v3 + 0], v1
+  ret v1
+b2():
+  store i64 [a=3] [v3 + 8], v2
+  ret v2
+}
+fn external @f_fold (i1, i64, i64, ptr) -> i64 {
+b0(v0: i1, v1: i64, v2: i64, v3: ptr):
+  v4: i1 = iconst 1
+  br_if v4, b1, b2
+b1():
+  store i64 [a=3] [v3 + 0], v1
+  ret v1
+b2():
+  store i64 [a=3] [v3 + 8], v2
+  ret v2
+}
+"#
+    let m = backend.ir.parse_module(src)?
+    backend.ir.verify_module(m)?
+    let b1_opt = std.mem.replace(mut m.funcs[0].body, .None)
+    let b2_opt = std.mem.replace(mut m.funcs[1].body, .None)
+    let .Some(f1) = b1_opt else {
+        assert false
+        return
+    }
+    let .Some(f2) = b2_opt else {
+        assert false
+        return
+    }
+
+    let ps1 = PassScratch.new()
+    let ac1 = AnalysisCache.new()
+    let ps2 = PassScratch.new()
+    let ac2 = AnalysisCache.new()
+
+    // Bind (ps1, ac1) on the already-clean function.
+    ps1.cs.sc.verify_cache = true
+    let out1 = run_cfg_simplify_cached(mut f1, .Full, mut ac1, mut ps1.cs)
+    ps1.cs.sc.verify_cache = false
+    assert !out1.changed
+    assert ps1.cs.sc.verify_err is .None
+    assert ac1.cs_cache.meta_valid && ac1.cs_cache.clean_valid && ac1.cs_cache.clean_full
+    assert !ps1.cs.cache.meta_valid && !ps1.cs.cache.clean_valid && !ps1.cs.cache.clean_full
+
+    // Bind (ps2, ac2) independently on the foldable function with matching shape/epochs.
+    ac2.ensure_flow(f2)
+    ps2.sync_cs(mut ac2)
+    assert ac1.gen == ac2.gen && cs_cache_is_live(ac1) && cs_cache_is_live(ac2)
+    assert f1.epoch == f2.epoch && f1.cfg_epoch == f2.cfg_epoch
+    assert f1.blocks.len() == f2.blocks.len() && f1.edges.len() == f2.edges.len()
+    assert f1.insts.len() == f2.insts.len() && f1.val_ty.len() == f2.val_ty.len()
+    assert f1.entry == f2.entry && f1.emit_order.len() == f2.emit_order.len()
+
+    // Even with stale flags on ps1.cs, swapping ps1 onto ac2 must not leak ac1's state.
+    ps1.cs.cache.meta_valid = true
+    ps1.cs.cache.clean_valid = true
+    ps1.cs.sc.body.absent = true
+    ps1.sync_cs(mut ac2)
+    assert !ac2.cs_cache.meta_valid && !ac2.cs_cache.clean_valid && !ac2.cs_cache.body.absent
+    assert !ps1.cs.cache.meta_valid && !ps1.cs.cache.clean_valid && !ps1.cs.sc.body.absent
+
+    ps1.cs.sc.verify_cache = true
+    ps1.cs.sc.verify_err = .None
+    let out2 = run_cfg_simplify_cached(mut f2, .Full, mut ac2, mut ps1.cs)
+    ps1.cs.sc.verify_cache = false
+    assert out2.changed
+    assert ps1.cs.sc.verify_err is .None
+    backend.ir.verify_func(m, f2)?
+    cs_checkout(mut ps1.cs, mut ac2)
+    assert cs_verify_cached_sets(f2, ps1.cs.sc) is .None
+    cs_checkin(mut ps1.cs, mut ac2)
+
+    // Swapping ps2 onto ac1 preserves ac1's own valid cached state for f1.
+    ps2.cs.sc.verify_cache = true
+    ps2.cs.sc.verify_err = .None
+    let out1_swap = run_cfg_simplify_cached(mut f1, .Full, mut ac1, mut ps2.cs)
+    ps2.cs.sc.verify_cache = false
+    assert !out1_swap.changed
+    assert ps2.cs.sc.verify_err is .None
+    assert ac1.cs_cache.meta_valid && ac1.cs_cache.clean_valid && ac1.cs_cache.clean_full
+    cs_checkout(mut ps2.cs, mut ac1)
+    assert cs_verify_cached_sets(f1, ps2.cs.sc) is .None
+    cs_checkin(mut ps2.cs, mut ac1)
 }
 
 test "clean mask preserves compact and dce invariants and sccp seed gate" {

@@ -2695,7 +2695,7 @@ test "ra_local: rejects invalid and conflicting Fixed operands via ra_assign_fix
     let allocs_oob: Vec<Loc> = [.Unassigned]
     let busy_oob = ra_busy_empty()
     let oob_rejected: bool = try {
-        let _ = ra_assign_fixed(f_oob, env, 0, 1, PRegSet.empty(), "ra_fast", mut allocs_oob, mut busy_oob)?
+        let _ = ra_assign_fixed(f_oob, env, 0, 1, PRegSet.empty(), PRegSet.empty(), "ra_fast", mut allocs_oob, mut busy_oob)?
         false
     } catch {
         Error.Internal { item, what } => item == "ra_fast" && what == "operand vreg out of bounds"

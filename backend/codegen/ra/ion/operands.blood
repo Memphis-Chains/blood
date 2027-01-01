@@ -437,6 +437,7 @@ priv fn ion_assign_pass_early_def(
     pools: IonRegPools,
     sp: IonInstSpan,
     clob: PRegSet,
+    wide_clob: PRegSet,
     eb: IonEmitBlock,
     hint_used: PRegSet,
     mut allocs: Vec<Loc>,
@@ -446,9 +447,10 @@ priv fn ion_assign_pass_early_def(
         let op = f.operands[sp.op_start + k]
         if op.kind != .EarlyDef || allocs[sp.op_start + k] != .Unassigned { continue }
         let d = op.vreg
+        let d_clob = if !wide_clob.is_empty() && f.vreg_units[d.idx()] > 1 { clob.union(wide_clob) } else { clob }
         let hd = eb.blk_home[d.idx()]
         if hd is .Reg(p) {
-            if !busy.use_busy.has(p) && !busy.def_busy.has(p) && !busy.early_busy.has(p) && !clob.has(p) {
+            if !busy.use_busy.has(p) && !busy.def_busy.has(p) && !busy.early_busy.has(p) && !d_clob.has(p) {
                 allocs[sp.op_start + k] = .Reg(p)
                 busy.def_busy.add(p)
                 busy.early_busy.add(p)
@@ -460,7 +462,7 @@ priv fn ion_assign_pass_early_def(
         let best = PReg.none()
         let best_score: i64 = 0
         for r in regs {
-            if busy.use_busy.has(r) || busy.def_busy.has(r) || busy.early_busy.has(r) || clob.has(r) { continue }
+            if busy.use_busy.has(r) || busy.def_busy.has(r) || busy.early_busy.has(r) || d_clob.has(r) { continue }
             let sc: i64 = 0
             if env.callee_saved.has(r) && !hint_used.has(r) { sc -= ion_fresh_cs_penalty(eb.avoid_fresh_cs) }
             if eb.live_reg[r.idx()] == NO_REG {
@@ -599,6 +601,7 @@ priv fn ion_assign_inst_operands(
     if op_len == 0 { return busy }
     let op_start = inst.op_start.to_u64()
     let clob = f.clobbers[inst.clobber.to_u64()]
+    let wide_clob = ra_call_wide_clobber(env, inst.flags)
     let sp = IonInstSpan {
         inst_idx,
         blk_end,
@@ -611,6 +614,7 @@ priv fn ion_assign_inst_operands(
     let n_vregs = f.vreg_class.len()
     let need_fixed = false
     let has_free_early = false
+    let has_wide_early = false
     let has_reuse = false
     let has_use = false
     let has_def = false
@@ -631,12 +635,19 @@ priv fn ion_assign_inst_operands(
         match op.kind {
             .Use => { if !is_fixed { has_use = true } },
             .Def => { if !is_fixed { has_def = true } },
-            .EarlyDef => { if !is_fixed { has_free_early = true } },
+            .EarlyDef => {
+                if !is_fixed {
+                    has_free_early = true
+                    if !wide_clob.is_empty() && op.vreg.idx() < n_vregs && f.vreg_units[op.vreg.idx()] > 1 {
+                        has_wide_early = true
+                    }
+                }
+            },
         }
     }
 
     if need_fixed {
-        has_free_early = ra_assign_fixed(f, env, op_start, op_len, clob, "ra_ion", mut allocs, mut busy)?
+        has_free_early = ra_assign_fixed(f, env, op_start, op_len, clob, wide_clob, "ra_ion", mut allocs, mut busy)?
     }
     if has_reuse {
         ion_assign_pass_reuse(f, env, pools, sp, eb, hint_used, mut allocs, mut busy)?
@@ -644,12 +655,13 @@ priv fn ion_assign_inst_operands(
     if has_use {
         let has_miss = ion_assign_pass_use_hits(f, pools, sp, has_free_early, eb, mut allocs, mut busy)
         if has_miss {
-            let prefer_clob = has_free_early && !clob.is_empty()
-            ion_assign_pass_use_misses(f, env, pools, sp, clob, prefer_clob, eb, hint_used, mut allocs, mut busy)?
+            let use_clob = if has_wide_early { clob.union(wide_clob) } else { clob }
+            let prefer_clob = has_free_early && !use_clob.is_empty()
+            ion_assign_pass_use_misses(f, env, pools, sp, use_clob, prefer_clob, eb, hint_used, mut allocs, mut busy)?
         }
     }
     if has_free_early {
-        ion_assign_pass_early_def(f, env, pools, sp, clob, eb, hint_used, mut allocs, mut busy)?
+        ion_assign_pass_early_def(f, env, pools, sp, clob, wide_clob, eb, hint_used, mut allocs, mut busy)?
     }
     if has_def {
         ion_assign_pass_def(f, env, pools, sp, eb, hint_used, mut allocs, mut busy)?

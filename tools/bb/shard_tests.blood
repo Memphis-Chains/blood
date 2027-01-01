@@ -63,6 +63,24 @@ test "driver.thinlto_policy reflects bb Config flags" {
     c_diff.diff_opt = true
     let p_diff = backend.driver.thinlto_policy(to_driver_options(c_diff))
     assert !p_diff.allow_custom_cc && !p_diff.allow_cold_cc
+
+    let c_dce = default_config()
+    c_dce.passes_csv = "dce"
+    let p_dce = backend.driver.thinlto_policy(to_driver_options(c_dce))
+    assert p_dce.max_insts == 0 && p_dce.max_shard_import_insts == 0 && p_dce.max_depth == 0
+    assert !p_dce.deduce_attrs && !p_dce.propagate_attrs
+    assert !p_dce.allow_custom_cc && !p_dce.allow_cold_cc
+    assert !p_dce.allow_ipcp && !p_dce.allow_internalize
+
+    let c_ipcp = default_config()
+    c_ipcp.passes_csv = "ipcp"
+    let p_ipcp = backend.driver.thinlto_policy(to_driver_options(c_ipcp))
+    assert !p_ipcp.allow_ipcp && !p_ipcp.allow_internalize
+
+    let c_skip = default_config()
+    c_skip.skip_ipo_global = true
+    let p_skip = backend.driver.thinlto_policy(to_driver_options(c_skip))
+    assert p_skip == p_dce
 }
 
 test "enrich_shard_bins_thinlto imports small callee across two .bbbin shards" {
@@ -102,5 +120,86 @@ entry:
         } else {
             assert false
         }
+    }
+}
+
+test "enrich_shard_bins_thinlto skips edits under --passes=dce and --skip-ipo-global" {
+    let s0_src = r#"define hidden i64 @leaf(i64 %x) {
+entry:
+  %r = add i64 %x, 1
+  ret i64 %r
+}
+
+define hidden i64 @big_leaf(i64 %x) noinline {
+entry:
+  %r = add i64 %x, 2
+  ret i64 %r
+}
+"#
+    let s1_src = r#"declare i64 @leaf(i64)
+declare i64 @big_leaf(i64)
+
+define i64 @caller(i64 %x) {
+entry:
+  %a = call i64 @leaf(i64 %x)
+  %b = call i64 @big_leaf(i64 %a)
+  ret i64 %b
+}
+"#
+    let c_dce = default_config()
+    c_dce.passes_csv = "dce"
+    let c_skip = default_config()
+    c_skip.skip_ipo_global = true
+    let configs: Vec<Config> = [move c_dce, move c_skip]
+    for c in move configs {
+        let m0 = backend.ll.import_module(s0_src, "s0")?
+        let m1 = backend.ll.import_module(s1_src, "s1")?
+        prepare_module_ok(mut m0, c.target)?
+        prepare_module_ok(mut m1, c.target)?
+        let .Some(orig_leaf) = m1.find_func("leaf") else {
+            assert false
+            return
+        }
+        let .Some(orig_big) = m1.find_func("big_leaf") else {
+            assert false
+            return
+        }
+        let orig_leaf_attrs = m1.funcs[orig_leaf.idx()].attrs
+        let orig_big_attrs = m1.funcs[orig_big.idx()].attrs
+        let bins: Vec<Vec<u8>> = [backend.ir.encode_bin(m0)?, backend.ir.encode_bin(m1)?]
+
+        let out: Vec<Vec<u8>> = []
+        provide { std.sys.Stdio.Capture } {
+            out = enrich_shard_bins_thinlto(move bins, c)?
+        }
+        assert out.len() == 2
+        let d0 = backend.ir.decode_bin(out[0].view_of())?
+        let d1 = backend.ir.decode_bin(out[1].view_of())?
+        backend.ir.verify_module(d0)?
+        backend.ir.verify_module(d1)?
+        let .Some(l0) = d0.find_func("leaf") else {
+            assert false
+            return
+        }
+        let .Some(b0) = d0.find_func("big_leaf") else {
+            assert false
+            return
+        }
+        let .Some(l1) = d1.find_func("leaf") else {
+            assert false
+            return
+        }
+        let .Some(b1) = d1.find_func("big_leaf") else {
+            assert false
+            return
+        }
+        assert d1.funcs[l1.idx()].linkage == .Import
+        assert d1.funcs[l1.idx()].body is .None
+        assert d1.funcs[l1.idx()].attrs == orig_leaf_attrs
+        assert d1.funcs[b1.idx()].attrs == orig_big_attrs
+        assert d0.sigs[d0.funcs[l0.idx()].sig.idx()].cc == .C
+        assert d0.sigs[d0.funcs[b0.idx()].sig.idx()].cc == .C
+        assert d1.sigs[d1.funcs[l1.idx()].sig.idx()].cc == .C
+        assert d1.sigs[d1.funcs[b1.idx()].sig.idx()].cc == .C
     }
 }

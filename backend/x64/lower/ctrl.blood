@@ -1,14 +1,103 @@
 namespace backend.x64
 
-priv fn x64_lo_push_icmp_ops(mut lc: X64LowerState, lhs: backend.ir.Val, rhs_opt: Option<backend.ir.Val>) -> bool {
-    let l_vr = x64_lo_vr(lc, lhs)
-    lc.op_scratch.push(backend.codegen.Operand.use_reg(l_vr))
-    if rhs_opt is .Some(rhs) {
-        let r_vr = x64_lo_vr(lc, rhs)
-        lc.op_scratch.push(backend.codegen.Operand.use_reg(r_vr))
-        return false
+@derive(Copy, Eq)
+priv enum BrIcmpPol {
+    Direct,
+    Inverted,
+}
+
+@derive(Copy)
+priv struct LoweredIcmpArm {
+    pub arm: IcmpArm,
+    pub lhs: backend.codegen.VReg,
+    pub rhs: backend.codegen.VReg,
+    pub from_shr: bool,
+}
+
+/// Lower a fused `ICmp` branch condition (single `.ICmp` or one arm of `BrICmp2`/`BrICmp3`/`BrICmp4`),
+/// rewriting 64-bit unsigned power-of-two compares (`k` in `32..=62`) into `ShiftRI` + compare against 0
+/// so the 64-bit constant drops in `pre_ra_dce` instead of materializing via `movabs`.
+priv fn x64_lo_lower_icmp_arm(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    cv: backend.ir.Val,
+    pol: BrIcmpPol,
+) -> LoweredIcmpArm fails { backend.codegen.Error } {
+    let ci = f.insts[f.val_def[cv.idx()].owner.to_u64()]
+    if x64_lo_emit_ucmp_pow2_shr(mut lc, f, ci) is .Some(sp) {
+        let (tmp, rcc) = sp
+        let cc = if pol == .Inverted { rcc.invert() } else { rcc }
+        return LoweredIcmpArm {
+            arm: IcmpArm { sz: .Q64, cc, has_imm: true, imm: 0 },
+            lhs: tmp,
+            rhs: backend.codegen.VReg.none(),
+            from_shr: true,
+        }
     }
-    true
+    let (sz, rcc, lhs, rhs_opt, imm) = x64_lo_match_icmp(f, cv)?
+    let cc = if pol == .Inverted { rcc.invert() } else { rcc }
+    let rhs = if rhs_opt is .Some(rv) { x64_lo_vr(lc, rv) } else { backend.codegen.VReg.none() }
+    LoweredIcmpArm {
+        arm: IcmpArm { sz, cc, has_imm: rhs_opt is .None, imm },
+        lhs: x64_lo_vr(lc, lhs),
+        rhs,
+        from_shr: false,
+    }
+}
+
+priv fn x64_lo_push_icmp_arm(mut lc: X64LowerState, la: LoweredIcmpArm) {
+    lc.op_scratch.push(backend.codegen.Operand.use_reg(la.lhs))
+    if !la.arm.has_imm {
+        lc.op_scratch.push(backend.codegen.Operand.use_reg(la.rhs))
+    }
+}
+
+/// Lower 2..=4 pure `ICmp` arms of a `BrICmp*` chain, emitting any `ShiftRI` before
+/// filling `lc.op_scratch`. When any arm uses `ShiftRI`, rotate the last emitted
+/// `ShiftRI` arm to slot 0 so `a1` reuses its `ZF` and elides `test tmp, tmp`
+/// (pure `and`/`or` of already-evaluated `ICmp`s commutes, and `ShiftRI` already
+/// invalidates earlier `EFLAGS` such as a preceding `sub`).
+priv fn x64_lo_prep_bricmp_arms(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    cvs: [backend.ir.Val],
+    pol: BrIcmpPol,
+) -> (IcmpArm, IcmpArm, IcmpArm, IcmpArm) fails { backend.codegen.Error } {
+    let n = cvs.len()
+    let empty = LoweredIcmpArm {
+        arm: IcmpArm { sz: .D32, cc: .E, has_imm: true, imm: 0 },
+        lhs: backend.codegen.VReg.none(),
+        rhs: backend.codegen.VReg.none(),
+        from_shr: false,
+    }
+    let a0 = x64_lo_lower_icmp_arm(mut lc, f, cvs[0], pol)?
+    let a1 = x64_lo_lower_icmp_arm(mut lc, f, cvs[1], pol)?
+    let a2 = empty
+    if n >= 3 { a2 = x64_lo_lower_icmp_arm(mut lc, f, cvs[2], pol)? }
+    let a3 = empty
+    if n >= 4 { a3 = x64_lo_lower_icmp_arm(mut lc, f, cvs[3], pol)? }
+    if a3.from_shr {
+        let first = a3
+        a3 = a2
+        a2 = a1
+        a1 = a0
+        a0 = first
+    } else if a2.from_shr {
+        let first = a2
+        a2 = a1
+        a1 = a0
+        a0 = first
+    } else if a1.from_shr {
+        let first = a1
+        a1 = a0
+        a0 = first
+    }
+    lc.op_scratch.clear()
+    x64_lo_push_icmp_arm(mut lc, a0)
+    x64_lo_push_icmp_arm(mut lc, a1)
+    if n >= 3 { x64_lo_push_icmp_arm(mut lc, a2) }
+    if n >= 4 { x64_lo_push_icmp_arm(mut lc, a3) }
+    (a0.arm, a1.arm, a2.arm, a3.arm)
 }
 
 // Switch/jump-table planning, control-flow lowering, and instruction dispatcher.
@@ -510,25 +599,17 @@ priv fn x64_lo_lower_inst_ctrl(
                             }
                         }
                     }
-                    let ci = f.insts[f.val_def[cv.idx()].owner.to_u64()]
-                    if x64_lo_emit_ucmp_pow2_shr(mut lc, f, ci) is .Some(sp) {
-                        let (tmp, rcc) = sp
-                        let cc = if inv { rcc.invert() } else { rcc }
-                        let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.use_reg(tmp)]
-                        x64_lo_emit(mut lc, .CmpImmBr { sz: .Q64, cc, imm: 0 }, ops[0..1], backend.codegen.RA_INST_BRANCH, 0)
-                        return
-                    }
-                    let (sz, rcc, lhs, rhs_opt, imm) = x64_lo_match_icmp(f, cv)?
-                    let cc = if inv { rcc.invert() } else { rcc }
-                    if rhs_opt is .Some(rhs) {
-                        let ops: [backend.codegen.Operand; 2] = [
-                            backend.codegen.Operand.use_reg(x64_lo_vr(lc, lhs)),
-                            backend.codegen.Operand.use_reg(x64_lo_vr(lc, rhs)),
-                        ]
-                        x64_lo_emit(mut lc, .CmpBr { sz, cc }, ops[0..2], backend.codegen.RA_INST_BRANCH, 0)
+                    let pol: BrIcmpPol = if inv { .Inverted } else { .Direct }
+                    let la = x64_lo_lower_icmp_arm(mut lc, f, cv, pol)?
+                    if la.arm.has_imm {
+                        let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.use_reg(la.lhs)]
+                        x64_lo_emit(mut lc, .CmpImmBr { sz: la.arm.sz, cc: la.arm.cc, imm: la.arm.imm }, ops[0..1], backend.codegen.RA_INST_BRANCH, 0)
                     } else {
-                        let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.use_reg(x64_lo_vr(lc, lhs))]
-                        x64_lo_emit(mut lc, .CmpImmBr { sz, cc, imm }, ops[0..1], backend.codegen.RA_INST_BRANCH, 0)
+                        let ops: [backend.codegen.Operand; 2] = [
+                            backend.codegen.Operand.use_reg(la.lhs),
+                            backend.codegen.Operand.use_reg(la.rhs),
+                        ]
+                        x64_lo_emit(mut lc, .CmpBr { sz: la.arm.sz, cc: la.arm.cc }, ops[0..2], backend.codegen.RA_INST_BRANCH, 0)
                     }
                 }
                 .FCmp { cv, inv } => {
@@ -555,56 +636,40 @@ priv fn x64_lo_lower_inst_ctrl(
                     }
                 }
                 .ICmp2 { is_or, inv, c1, c2 } => {
-                    let (sz1, rcc1, l1, r1_opt, imm1) = x64_lo_match_icmp(f, c1)?
-                    let (sz2, rcc2, l2, r2_opt, imm2) = x64_lo_match_icmp(f, c2)?
-                    let cc1 = if inv { rcc1.invert() } else { rcc1 }
-                    let cc2 = if inv { rcc2.invert() } else { rcc2 }
-                    lc.op_scratch.clear()
-                    let has_imm1 = x64_lo_push_icmp_ops(mut lc, l1, r1_opt)
-                    let has_imm2 = x64_lo_push_icmp_ops(mut lc, l2, r2_opt)
+                    let cvs: [backend.ir.Val; 2] = [c1, c2]
+                    let pol: BrIcmpPol = if inv { .Inverted } else { .Direct }
+                    let (a1, a2, _, _) = x64_lo_prep_bricmp_arms(mut lc, f, cvs[0..2], pol)?
                     x64_lo_emit_scratch(
                         mut lc,
-                        .BrICmp2 { is_or, sz1, cc1, has_imm1, imm1, sz2, cc2, has_imm2, imm2 },
+                        .BrICmp2 {
+                            is_or,
+                            sz1: a1.sz, cc1: a1.cc, has_imm1: a1.has_imm, imm1: a1.imm,
+                            sz2: a2.sz, cc2: a2.cc, has_imm2: a2.has_imm, imm2: a2.imm,
+                        },
                         backend.codegen.RA_INST_BRANCH,
                         0,
                     )
                 }
                 .ICmp3 { is_or, inv, c1, c2, c3 } => {
-                    let (sz1, rcc1, l1, r1_opt, imm1) = x64_lo_match_icmp(f, c1)?
-                    let (sz2, rcc2, l2, r2_opt, imm2) = x64_lo_match_icmp(f, c2)?
-                    let (sz3, rcc3, l3, r3_opt, imm3) = x64_lo_match_icmp(f, c3)?
-                    let cc1 = if inv { rcc1.invert() } else { rcc1 }
-                    let cc2 = if inv { rcc2.invert() } else { rcc2 }
-                    let cc3 = if inv { rcc3.invert() } else { rcc3 }
-                    lc.op_scratch.clear()
-                    let has_imm1 = x64_lo_push_icmp_ops(mut lc, l1, r1_opt)
-                    let has_imm2 = x64_lo_push_icmp_ops(mut lc, l2, r2_opt)
-                    let has_imm3 = x64_lo_push_icmp_ops(mut lc, l3, r3_opt)
+                    let cvs: [backend.ir.Val; 3] = [c1, c2, c3]
+                    let pol: BrIcmpPol = if inv { .Inverted } else { .Direct }
+                    let (a1, a2, a3, _) = x64_lo_prep_bricmp_arms(mut lc, f, cvs[0..3], pol)?
                     x64_lo_emit_scratch(
                         mut lc,
-                        .BrICmp3 { is_or, sz1, cc1, has_imm1, imm1, sz2, cc2, has_imm2, imm2, sz3, cc3, has_imm3, imm3 },
+                        .BrICmp3 {
+                            is_or,
+                            sz1: a1.sz, cc1: a1.cc, has_imm1: a1.has_imm, imm1: a1.imm,
+                            sz2: a2.sz, cc2: a2.cc, has_imm2: a2.has_imm, imm2: a2.imm,
+                            sz3: a3.sz, cc3: a3.cc, has_imm3: a3.has_imm, imm3: a3.imm,
+                        },
                         backend.codegen.RA_INST_BRANCH,
                         0,
                     )
                 }
                 .ICmp4 { is_or, inv, c1, c2, c3, c4 } => {
-                    let (sz1, rcc1, l1, r1_opt, imm1) = x64_lo_match_icmp(f, c1)?
-                    let (sz2, rcc2, l2, r2_opt, imm2) = x64_lo_match_icmp(f, c2)?
-                    let (sz3, rcc3, l3, r3_opt, imm3) = x64_lo_match_icmp(f, c3)?
-                    let (sz4, rcc4, l4, r4_opt, imm4) = x64_lo_match_icmp(f, c4)?
-                    let cc1 = if inv { rcc1.invert() } else { rcc1 }
-                    let cc2 = if inv { rcc2.invert() } else { rcc2 }
-                    let cc3 = if inv { rcc3.invert() } else { rcc3 }
-                    let cc4 = if inv { rcc4.invert() } else { rcc4 }
-                    lc.op_scratch.clear()
-                    let has_imm1 = x64_lo_push_icmp_ops(mut lc, l1, r1_opt)
-                    let has_imm2 = x64_lo_push_icmp_ops(mut lc, l2, r2_opt)
-                    let has_imm3 = x64_lo_push_icmp_ops(mut lc, l3, r3_opt)
-                    let has_imm4 = x64_lo_push_icmp_ops(mut lc, l4, r4_opt)
-                    let a1 = IcmpArm { sz: sz1, cc: cc1, has_imm: has_imm1, imm: imm1 }
-                    let a2 = IcmpArm { sz: sz2, cc: cc2, has_imm: has_imm2, imm: imm2 }
-                    let a3 = IcmpArm { sz: sz3, cc: cc3, has_imm: has_imm3, imm: imm3 }
-                    let a4 = IcmpArm { sz: sz4, cc: cc4, has_imm: has_imm4, imm: imm4 }
+                    let cvs: [backend.ir.Val; 4] = [c1, c2, c3, c4]
+                    let pol: BrIcmpPol = if inv { .Inverted } else { .Direct }
+                    let (a1, a2, a3, a4) = x64_lo_prep_bricmp_arms(mut lc, f, cvs[0..4], pol)?
                     x64_lo_emit_scratch(
                         mut lc,
                         .BrICmp4 { is_or, a1, a2, a3, a4 },

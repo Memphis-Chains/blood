@@ -20,21 +20,13 @@ pub struct ThinLinkedShard {
 }
 
 /// Builds the `opt.ThinLtoPolicy` implied by `options`.
-/// Disabling `Inline` zeroes cross-shard import budgets and resets
-/// `hot_scale_pct` to 100; TPDE or `!options.opt.allow_custom_cc` disables
-/// custom and cold calling conventions.
+/// Delegates `opt.Options` gating (`level`, `whole_program`, `Inline`,
+/// `allow_custom_cc`, `skip_ipo_global`, and `pass_list`) to
+/// `opt.ThinLtoPolicy.for_options`, and disables custom and cold calling
+/// conventions when TPDE is selected.
 pub fn thinlto_policy(options: Options) -> backend.opt.ThinLtoPolicy {
-    let p = backend.opt.ThinLtoPolicy.for_level(options.opt.level, options.opt.whole_program)
-    if !options.opt.enabled(.Inline) {
-        p.max_insts = 0
-        p.max_hint_insts = 0
-        p.max_single_caller_insts = 0
-        p.max_transitive_insts = 0
-        p.max_shard_import_insts = 0
-        p.max_depth = 0
-        p.hot_scale_pct = 100
-    }
-    if options.spec.use_tpde || !options.opt.allow_custom_cc {
+    let p = backend.opt.ThinLtoPolicy.for_options(options.opt)
+    if options.spec.use_tpde {
         p.allow_custom_cc = false
         p.allow_cold_cc = false
     }

@@ -1335,3 +1335,282 @@ test "arm64 tpde deduplicates masked i8 switch cases keeping first IR match" {
     assert a64_tpp_tramp_loads_imm(sh_wv, sh_s.case_offs[0], sh_s.shared_off, 92)
     assert !a64_tpp_tramp_loads_imm(sh_wv, sh_s.case_offs[0], sh_s.shared_off, 12)
 }
+
+priv fn a64_tpp_err_is_internal(e: backend.codegen.Error, expected_what: str) -> bool {
+    match e {
+        .Internal { item, what } => item == "arm64 tpde" && what == expected_what,
+        .Unsupported { item: _, what: _ } => false,
+    }
+}
+
+priv fn a64_tpp_check_fp_bin_misroute(ty: backend.ir.Ty, bad_op: backend.ir.Op) fails { backend.codegen.Error } {
+    let m = backend.ir.Module.new("tpp_fp_bin_bad")
+    let sig = m.add_sig(backend.ir.Sig.simple(.C, [ty, ty], [ty]))
+    let f = backend.ir.Func.new("f", sig)
+    let b0 = f.add_block()
+    let a = f.add_param(b0, ty)
+    let b = f.add_param(b0, ty)
+    let r = f.bin(b0, .FAdd, ty, a, b)
+    let _ = f.ret1(b0, r)
+
+    let st = a64_tpt_state_for(f, false)?
+    a64_tp_pass0(mut st, m, f)?
+    let acv = st.plan.canon[a.idx()]
+    let bcv = st.plan.canon[b.idx()]
+    let rcv = st.plan.canon[r.idx()]
+    st.plan.rem_uses[acv.to_u64()] = 1
+    st.plan.rem_uses[bcv.to_u64()] = 1
+    a64_tp_bind_fpr(mut st, acv, V0)
+    a64_tp_bind_fpr(mut st, bcv, V1)
+
+    let mctx = backend.codegen.ModuleState.for_target(a64_tpt_spec(.LinuxGnu))?
+    let inst = backend.ir.Inst { op: bad_op, ty, flags: 0, extra: 0, a: a.id, b: b.id, c: backend.ir.NONE, res: r.id, res2: backend.ir.NONE }
+    let matched = match try a64_tp_emit_fp_bin(mut st, mut mctx, f, inst, rcv) {
+        .Err(e) => a64_tpp_err_is_internal(e, "unexpected op in fp binary emitter"),
+        .Ok(_) => false,
+    }
+    assert matched
+    assert st.enc.pos() == 0
+}
+
+priv fn a64_tpp_check_fp_un_misroute(ty: backend.ir.Ty, bad_op: backend.ir.Op) fails { backend.codegen.Error } {
+    let m = backend.ir.Module.new("tpp_fp_un_bad")
+    let sig = m.add_sig(backend.ir.Sig.simple(.C, [ty], [ty]))
+    let f = backend.ir.Func.new("f", sig)
+    let b0 = f.add_block()
+    let a = f.add_param(b0, ty)
+    let r = f.unary(b0, .FNeg, ty, a)
+    let _ = f.ret1(b0, r)
+
+    let st = a64_tpt_state_for(f, false)?
+    a64_tp_pass0(mut st, m, f)?
+    let acv = st.plan.canon[a.idx()]
+    let rcv = st.plan.canon[r.idx()]
+    st.plan.rem_uses[acv.to_u64()] = 1
+    a64_tp_bind_fpr(mut st, acv, V0)
+
+    let inst = backend.ir.Inst { op: bad_op, ty, flags: 0, extra: 0, a: a.id, b: backend.ir.NONE, c: backend.ir.NONE, res: r.id, res2: backend.ir.NONE }
+    let matched = match try a64_tp_emit_fp_un(mut st, f, inst, rcv) {
+        .Err(e) => a64_tpp_err_is_internal(e, "unexpected op in fp unary emitter"),
+        .Ok(_) => false,
+    }
+    assert matched
+    assert st.enc.pos() == 0
+}
+
+priv fn a64_tpp_check_int_ovf_misroute(ty: backend.ir.Ty, bad_op: backend.ir.Op) fails { backend.codegen.Error } {
+    let m = backend.ir.Module.new("tpp_int_ovf_bad")
+    let sig = m.add_sig(backend.ir.Sig.simple(.C, [ty, ty], [ty]))
+    let f = backend.ir.Func.new("f", sig)
+    let b0 = f.add_block()
+    let a = f.add_param(b0, ty)
+    let b = f.add_param(b0, ty)
+    let (rv, rf) = f.ovf(b0, .SAddOvf, ty, a, b)
+    let _ = f.ret1(b0, rv)
+
+    let st = a64_tpt_state_for(f, false)?
+    a64_tp_pass0(mut st, m, f)?
+    let acv = st.plan.canon[a.idx()]
+    let bcv = st.plan.canon[b.idx()]
+    let rcv = st.plan.canon[rv.idx()]
+    st.plan.rem_uses[acv.to_u64()] = 1
+    st.plan.rem_uses[bcv.to_u64()] = 1
+    a64_tp_bind_gpr(mut st, acv, X0)
+    a64_tp_bind_gpr(mut st, bcv, X1)
+
+    let inst = backend.ir.Inst { op: bad_op, ty, flags: 0, extra: 0, a: a.id, b: b.id, c: backend.ir.NONE, res: rv.id, res2: rf.id }
+    let matched = match try a64_tp_emit_int_ovf(mut st, f, inst, rcv) {
+        .Err(e) => a64_tpp_err_is_internal(e, "unexpected op in int overflow emitter"),
+        .Ok(_) => false,
+    }
+    assert matched
+    assert st.enc.pos() == 0
+}
+
+priv fn a64_tpp_check_vec_int_misroutes() fails { backend.codegen.Error } {
+    let m = backend.ir.Module.new("tpp_vec_int_bad")
+    let sig = m.add_sig(backend.ir.Sig.simple(.C, [.I32x4], [.I32x4]))
+    let f = backend.ir.Func.new("f", sig)
+    let b0 = f.add_block()
+    let a = f.add_param(b0, .I32x4)
+    let r = f.unary(b0, .INeg, .I32x4, a)
+    let _ = f.ret1(b0, r)
+
+    let st = a64_tpt_state_for(f, false)?
+    a64_tp_pass0(mut st, m, f)?
+    let acv = st.plan.canon[a.idx()]
+    let rcv = st.plan.canon[r.idx()]
+    st.plan.rem_uses[acv.to_u64()] = 1
+    a64_tp_bind_fpr(mut st, acv, V0)
+    let un_inst = backend.ir.Inst { op: .IAdd, ty: .I32x4, flags: 0, extra: 0, a: a.id, b: backend.ir.NONE, c: backend.ir.NONE, res: r.id, res2: backend.ir.NONE }
+    let un_err = match try a64_tp_emit_int_un(mut st, f, un_inst, rcv) {
+        .Err(e) => e is .Unsupported { item: _, what: _ },
+        .Ok(_) => false,
+    }
+    assert un_err
+
+    let mr = backend.ir.Module.new("tpp_vec_red_bad")
+    let rsig = mr.add_sig(backend.ir.Sig.simple(.C, [.I32x4], [.I32]))
+    let fr = backend.ir.Func.new("fr", rsig)
+    let rb0 = fr.add_block()
+    let ra = fr.add_param(rb0, .I32x4)
+    let rr = fr.unary(rb0, .VReduceAdd, .I32, ra)
+    let _ = fr.ret1(rb0, rr)
+
+    let rst = a64_tpt_state_for(fr, false)?
+    a64_tp_pass0(mut rst, mr, fr)?
+    let racv = rst.plan.canon[ra.idx()]
+    let rrcv = rst.plan.canon[rr.idx()]
+    rst.plan.rem_uses[racv.to_u64()] = 1
+    a64_tp_bind_fpr(mut rst, racv, V0)
+    let red_inst = backend.ir.Inst { op: .IAdd, ty: .I32, flags: 0, extra: 0, a: ra.id, b: backend.ir.NONE, c: backend.ir.NONE, res: rr.id, res2: backend.ir.NONE }
+    let red_err = match try a64_tp_emit_vec_reduce(mut rst, fr, red_inst, rrcv) {
+        .Err(e) => e is .Unsupported { item: _, what: _ },
+        .Ok(_) => false,
+    }
+    assert red_err
+}
+
+test "arm64 tpde emitters fail closed on misrouted opcodes" {
+    let fp_tys: Vec<backend.ir.Ty> = [.F32, .F64, .F32x4, .F64x2]
+    for i in 0..fp_tys.len() {
+        let ty = fp_tys[i]
+        assert (try a64_tpp_check_fp_bin_misroute(ty, .FNeg)) is .Ok(_)
+        assert (try a64_tpp_check_fp_bin_misroute(ty, .IAdd)) is .Ok(_)
+        assert (try a64_tpp_check_fp_un_misroute(ty, .FAdd)) is .Ok(_)
+        assert (try a64_tpp_check_fp_un_misroute(ty, .INeg)) is .Ok(_)
+    }
+    assert (try a64_tpp_check_int_ovf_misroute(.I32, .IAdd)) is .Ok(_)
+    assert (try a64_tpp_check_int_ovf_misroute(.I64, .IMul)) is .Ok(_)
+    assert (try a64_tpp_check_vec_int_misroutes()) is .Ok(_)
+}
+
+test "arm64 tpde emits explicit FCopysign, FNearest, and SMulOvf" {
+    let fp_tys: Vec<backend.ir.Ty> = [.F32, .F64, .F32x4, .F64x2]
+    for i in 0..fp_tys.len() {
+        let ty = fp_tys[i]
+        let mc = backend.ir.Module.new("tpp_fcopysign")
+        let csig = mc.add_sig(backend.ir.Sig.simple(.C, [ty, ty], [ty]))
+        let cfid = mc.declare_func("cs", csig, .External, 0)
+        let cf = backend.ir.Func.new("cs", csig)
+        let cb0 = cf.add_block()
+        let ca = cf.add_param(cb0, ty)
+        let cb = cf.add_param(cb0, ty)
+        let cr = cf.bin(cb0, .FCopysign, ty, ca, cb)
+        let _ = cf.ret1(cb0, cr)
+        mc.define_func(cfid, move cf)
+        let .Some(cws) = a64_tpp_func_words(mc, .LinuxGnu) else {
+            assert false
+            return
+        }
+        // bsl v30.16b, vn.16b, vm.16b
+        assert a64_tpp_has_word(cws.view_of(), 0xFFE0_FC00, 0x6E60_1C00)
+
+        let mn = backend.ir.Module.new("tpp_fnearest")
+        let nsig = mn.add_sig(backend.ir.Sig.simple(.C, [ty], [ty]))
+        let nfid = mn.declare_func("nr", nsig, .External, 0)
+        let nf = backend.ir.Func.new("nr", nsig)
+        let nb0 = nf.add_block()
+        let na = nf.add_param(nb0, ty)
+        let nr = nf.unary(nb0, .FNearest, ty, na)
+        let _ = nf.ret1(nb0, nr)
+        mn.define_func(nfid, move nf)
+        let .Some(nws) = a64_tpp_func_words(mn, .LinuxGnu) else {
+            assert false
+            return
+        }
+        // frintn d/s
+        let frintn_pat: u32 = if ty == .F64 || ty == .F64x2 { 0x1E64_4000 } else { 0x1E24_4000 }
+        assert a64_tpp_has_word(nws.view_of(), 0xFFFF_FC00, frintn_pat)
+    }
+
+    let mo = backend.ir.Module.new("tpp_smul_ovf")
+    let osig = mo.add_sig(backend.ir.Sig.simple(.C, [.I64, .I64], [.I64]))
+    let ofid = mo.declare_func("sm", osig, .External, 0)
+    let ovf_f = backend.ir.Func.new("sm", osig)
+    let ob0 = ovf_f.add_block()
+    let oa = ovf_f.add_param(ob0, .I64)
+    let ob = ovf_f.add_param(ob0, .I64)
+    let (ov, oflg) = ovf_f.ovf(ob0, .SMulOvf, .I64, oa, ob)
+    let out = ovf_f.select(ob0, oflg, oa, ov)
+    let _ = ovf_f.ret1(ob0, out)
+    mo.define_func(ofid, move ovf_f)
+    assert a64_tpt_compile_both(mo, 1)
+}
+
+priv fn a64_tpp_order_has(order: [u8], r: u8) -> bool {
+    for i in 0..order.len() {
+        if order[i] == r { return true }
+    }
+    false
+}
+
+priv fn a64_tpp_check_hint_ranges() fails { backend.codegen.Error } {
+    let m = backend.ir.Module.new("tpp_hint_ranges")
+    let sig = m.add_sig(backend.ir.Sig.simple(.C, [.I64, .F64], [.I64]))
+    let f = backend.ir.Func.new("h", sig)
+    let b0 = f.add_block()
+    let g0 = f.add_param(b0, .I64)
+    let f0 = f.add_param(b0, .F64)
+    let _ = f.ret1(b0, g0)
+
+    let st = a64_tpt_state_for(f, false)?
+    a64_tp_pass0(mut st, m, f)?
+
+    let limit: u64 = 256
+    for ri in 0..limit {
+        let r = ri.to_u8()
+        let in_gpr = a64_tpp_order_has(st.cache.gpr.order.view_of(), r)
+        let in_fpr = a64_tpp_order_has(st.cache.fpr.order.view_of(), r)
+        assert a64_tp_is_alloc_gpr(r) == in_gpr
+        assert a64_tp_is_alloc_gpr(r) == (ri < 16)
+        assert a64_tp_is_alloc_fpr(r) == in_fpr
+        assert a64_tp_is_alloc_fpr(r) == (ri < 8 || (ri >= 16 && ri < 30))
+    }
+
+    // Explicit boundary checks for reserved/callee-saved/sentinel registers.
+    assert a64_tp_is_alloc_gpr(0) && a64_tp_is_alloc_gpr(15)
+    assert !a64_tp_is_alloc_gpr(IP0) && !a64_tp_is_alloc_gpr(IP1)
+    assert !a64_tp_is_alloc_gpr(18) && !a64_tp_is_alloc_gpr(FP)
+    assert !a64_tp_is_alloc_gpr(XZR) && !a64_tp_is_alloc_gpr(A64_TP_NO_REG)
+    assert a64_tp_is_alloc_fpr(0) && a64_tp_is_alloc_fpr(7)
+    assert !a64_tp_is_alloc_fpr(8) && !a64_tp_is_alloc_fpr(15)
+    assert a64_tp_is_alloc_fpr(16) && a64_tp_is_alloc_fpr(29)
+    assert !a64_tp_is_alloc_fpr(V30) && !a64_tp_is_alloc_fpr(V31)
+    assert !a64_tp_is_alloc_fpr(32) && !a64_tp_is_alloc_fpr(A64_TP_NO_REG)
+
+    // Free in-range hints are reused directly.
+    assert a64_tp_alloc_dst_gpr(mut st, f, 15)? == 15
+    assert a64_tp_alloc_dst_fpr(mut st, f, 7)? == 7
+    assert a64_tp_alloc_dst_fpr(mut st, f, 29)? == 29
+
+    // Out-of-range hints are ignored and fall back to an allocatable register.
+    let bad_gprs: Vec<u8> = [IP0, IP1, 18, FP, XZR, A64_TP_NO_REG]
+    for i in 0..bad_gprs.len() {
+        let h = bad_gprs[i]
+        let got = a64_tp_alloc_dst_gpr(mut st, f, h)?
+        assert got != h && a64_tp_is_alloc_gpr(got)
+    }
+    let bad_fprs: Vec<u8> = [8, 15, V30, V31, 32, A64_TP_NO_REG]
+    for i in 0..bad_fprs.len() {
+        let h = bad_fprs[i]
+        let got = a64_tp_alloc_dst_fpr(mut st, f, h)?
+        assert got != h && a64_tp_is_alloc_fpr(got)
+    }
+
+    // Occupied in-range hints are not reused.
+    let gcv = st.plan.canon[g0.idx()]
+    let fcv = st.plan.canon[f0.idx()]
+    st.plan.rem_uses[gcv.to_u64()] = 1
+    st.plan.rem_uses[fcv.to_u64()] = 1
+    a64_tp_bind_gpr(mut st, gcv, 15)
+    a64_tp_bind_fpr(mut st, fcv, 29)
+    let got_g = a64_tp_alloc_dst_gpr(mut st, f, 15)?
+    let got_f = a64_tp_alloc_dst_fpr(mut st, f, 29)?
+    assert got_g != 15 && a64_tp_is_alloc_gpr(got_g)
+    assert got_f != 29 && a64_tp_is_alloc_fpr(got_f)
+}
+
+test "arm64 tpde allocatable register predicates match bank orders and dst hints" {
+    assert (try a64_tpp_check_hint_ranges()) is .Ok(_)
+}

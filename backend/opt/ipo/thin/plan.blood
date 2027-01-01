@@ -44,9 +44,13 @@ pub struct ThinLtoPolicy {
     pub pgo_hot_scale_pct: u32,
     pub pgo_very_hot_scale_pct: u32,
     pub deduce_attrs: bool,
+    pub propagate_attrs: bool = true,
     pub whole_program: bool,
     pub allow_custom_cc: bool,
     pub allow_cold_cc: bool,
+    /// Home-closed IPCP; requires `allow_internalize` (and `whole_program` at apply time).
+    pub allow_ipcp: bool = true,
+    pub allow_internalize: bool = true,
     pub level: Level,
     pub min_size: bool = false,
 }
@@ -80,6 +84,10 @@ priv fn tl_policy_pgo_scales(level: Level) -> (u32, u32) {
     }
 }
 
+/// Build the default `ThinLtoPolicy` for `level` and `whole_program`.
+/// Matches the single-module pipeline: `.O0` disables attribute deduction and
+/// propagation (`FnAttr`), and `.O0`/`.O1` disable internalization
+/// (`GlobalDce`), home-closed IPCP, and custom calling-convention promotion.
 pub fn ThinLtoPolicy.for_level(level: Level, whole_program: bool) -> ThinLtoPolicy {
     let (max_insts, max_hint_insts, max_single_caller_insts, max_transitive_insts) = tl_policy_budgets(level)
     let (max_shard_import_insts, max_depth, hot_scale_pct) = tl_policy_caps(level)
@@ -96,12 +104,82 @@ pub fn ThinLtoPolicy.for_level(level: Level, whole_program: bool) -> ThinLtoPoli
         pgo_hot_scale_pct,
         pgo_very_hot_scale_pct,
         deduce_attrs: level != .O0,
+        propagate_attrs: level != .O0,
         whole_program,
         allow_custom_cc: cc_custom_enabled(level, .ThinLto),
         allow_cold_cc: is_o2_plus,
+        allow_ipcp: ipcp_level_enabled(level),
+        allow_internalize: level != .O0 && level != .O1,
         level,
         min_size: level == .Oz,
     }
+}
+
+priv fn tl_clear_import_budgets(mut p: ThinLtoPolicy) {
+    p.max_insts = 0
+    p.max_hint_insts = 0
+    p.max_single_caller_insts = 0
+    p.max_transitive_insts = 0
+    p.max_shard_import_insts = 0
+    p.max_depth = 0
+    p.hot_scale_pct = 100
+}
+
+/// Build the `ThinLtoPolicy` implied by `options`, honoring `level`,
+/// `whole_program`, `PassToggle.Inline`, `allow_custom_cc`, `skip_ipo_global`,
+/// and any custom `pass_list`. Setting `skip_ipo_global` disables every
+/// cross-shard edit (imports, attribute deduction and propagation, calling
+/// convention promotion, IPCP, and internalization). Normalizes `allow_ipcp`
+/// to `false` whenever `allow_internalize` is `false`.
+pub fn ThinLtoPolicy.for_options(options: Options) -> ThinLtoPolicy {
+    let p = ThinLtoPolicy.for_level(options.level, options.whole_program)
+    let allow_inline = options.enabled(.Inline) && !options.skip_ipo_global
+    let allow_fnattr = !options.skip_ipo_global
+    let allow_cc = options.allow_custom_cc && !options.skip_ipo_global
+    let allow_ipcp = p.allow_ipcp && !options.skip_ipo_global
+    let allow_internalize = p.allow_internalize && !options.skip_ipo_global
+    if options.pass_list is .Some(pl) {
+        let has_inline = false
+        let has_fnattr = false
+        let has_arg_promote = false
+        let has_ipcp = false
+        let has_global_dce = false
+        for i in 0..pl.len() {
+            if Pass.parse(pl[i]) is .Some(pass) {
+                // Single-module `ArgPromote` owns `run_callconv_select`.
+                if pass == .Inline {
+                    has_inline = true
+                } else if pass == .FnAttr {
+                    has_fnattr = true
+                } else if pass == .ArgPromote {
+                    has_arg_promote = true
+                } else if pass == .Ipcp {
+                    has_ipcp = true
+                } else if pass == .GlobalDce {
+                    has_global_dce = true
+                }
+            }
+        }
+        allow_inline = allow_inline && has_inline
+        allow_fnattr = allow_fnattr && has_fnattr
+        allow_cc = allow_cc && has_arg_promote
+        allow_ipcp = allow_ipcp && has_ipcp
+        allow_internalize = allow_internalize && has_global_dce
+    }
+    if !allow_inline {
+        tl_clear_import_budgets(mut p)
+    }
+    if !allow_fnattr {
+        p.deduce_attrs = false
+        p.propagate_attrs = false
+    }
+    if !allow_cc {
+        p.allow_custom_cc = false
+        p.allow_cold_cc = false
+    }
+    p.allow_internalize = allow_internalize
+    p.allow_ipcp = allow_ipcp && allow_internalize
+    p
 }
 
 pub fn ThinLtoPolicy.default() -> ThinLtoPolicy {

@@ -233,6 +233,7 @@ pub struct ModuleDriver {
     priv early_state: Vec<EarlyFuncState>,
     priv mod_absent: u32,
     priv attr1_changed: bool,
+    priv attr_drop: [u64; 4],
     priv fnattr_changed: Vec<bool>,
     priv libc_str: LibcStrIds,
     priv has_deep_frame_addr: bool,
@@ -390,6 +391,7 @@ priv fn olib_driver_new(m: backend.ir.Module, options: Options, deep_override: O
         early_state: move early_state,
         mod_absent: 0,
         attr1_changed: false,
+        attr_drop: olib_build_attr_drop_masks(),
         fnattr_changed: [],
         libc_str,
         has_deep_frame_addr,
@@ -666,6 +668,9 @@ priv fn olib_driver_pick_step(mut d: ModuleDriver, m: backend.ir.Module, f: back
         if ps.pass == .Tre { env.tre_decl_ok = tre_decl_eligible(m, f, fid, d.options.whole_program) }
         let reason = olib_pipe_check_skip(mut d.pipe, mut d.cache, ps, f, fid, env)
         if reason != .Run {
+            // Verify only exact no-op claims (Idempotent, ExactGate). AfterPrev
+            // and Heuristic are intentional schedule/heuristic skips, not exact
+            // no-op claims, so they are deliberately excluded from verify_gates.
             if vg && (reason == .Idempotent || reason == .ExactGate) {
                 if olib_gate_verify_skip(d, m, f, fid, ps, smode, reason) is .Some(e) {
                     d.gate_error = .Some(e.clone())
@@ -681,52 +686,19 @@ priv fn olib_driver_pick_step(mut d: ModuleDriver, m: backend.ir.Module, f: back
     .None
 }
 
-// High bits packed into `EarlyFuncState.done` / `LateFuncSeed.init_mask`
-// (disjoint from `0..PASS_COUNT`) so serial, `shard_mem`, and `BBSH` file
-// sharding carry identical Early-to-Late skip metadata without wire changes.
-priv const OLIB_SEED_UNTOUCHED: u64 = 0x8000_0000_0000_0000
-priv const OLIB_SEED_ATTR_CLEAN: u64 = 0x4000_0000_0000_0000
-priv const OLIB_SEED_CSE_RAN: u64 = 0x2000_0000_0000_0000
-priv const OLIB_SEED_MEMCPY_RAN: u64 = 0x1000_0000_0000_0000
-priv const OLIB_SEED_IC_CLEAN: u64 = 0x0800_0000_0000_0000
-priv const OLIB_SEED_ATTR_BITS: u64 = OLIB_SEED_ATTR_CLEAN | OLIB_SEED_CSE_RAN | OLIB_SEED_MEMCPY_RAN | OLIB_SEED_IC_CLEAN
-priv const OLIB_SEED_PASS_MASK: u64 = 0x07FF_FFFF_FFFF_FFFF
-
-@derive(Copy, Eq)
-priv enum AttrDirtyKind {
-    SelfOther,
-    SelfMemory,
-    Callee,
-    PostEarly,
-}
-
-// Early-to-Late seed and pass-clean bits dropped on attribute changes;
-// always keeps OLIB_SEED_UNTOUCHED for flow/SROA state.
-@inline
-priv fn olib_attr_dirty_drop_mask(kind: AttrDirtyKind) -> u64 {
-    let mem = olib_pass_bit(.Cse) | olib_pass_bit(.MemcpyOpt)
-    let callee = OLIB_SEED_ATTR_BITS | mem | olib_pass_bit(.Dce)
-    match kind {
-        .SelfOther => OLIB_SEED_ATTR_BITS,
-        .SelfMemory => OLIB_SEED_ATTR_BITS | mem,
-        .Callee => callee,
-        .PostEarly => callee | olib_pass_bit(.InstCombine) | olib_pass_bit(.Prove),
-    }
-}
-
 priv fn olib_capture_early_state(d: ModuleDriver, m: backend.ir.Module, fi: u64, f: backend.ir.Func) -> EarlyFuncState {
     let done = d.pipe.clean_mask
     if d.pipe.flow_dirty != .Full {
         done = done | OLIB_SEED_UNTOUCHED | OLIB_SEED_ATTR_CLEAN
     }
     if fps_ran(d.pipe, .Cse) {
-        done = done | OLIB_SEED_CSE_RAN
+        done = done | olib_pass_info(.Cse).seed_bit
     }
     if fps_ran(d.pipe, .MemcpyOpt) {
-        done = done | OLIB_SEED_MEMCPY_RAN
+        done = done | olib_pass_info(.MemcpyOpt).seed_bit
     }
     if fps_ran(d.pipe, .InstCombine) && !fps_changed_since(d.pipe, .Cse, .InstCombine) {
-        done = done | OLIB_SEED_IC_CLEAN
+        done = done | olib_pass_info(.InstCombine).seed_bit
     }
     EarlyFuncState {
         epoch: f.epoch,
@@ -816,11 +788,11 @@ priv fn olib_compute_late_seed(d: ModuleDriver, m: backend.ir.Module, fi: u64, f
                     (fi < d.fnattr_changed.len() && d.fnattr_changed[fi])
                 let drop: u64 = if self_ch {
                     let kind: AttrDirtyKind = if self_sig_ch || self_nofree_ch { .SelfMemory } else { .SelfOther }
-                    olib_attr_dirty_drop_mask(kind)
+                    d.attr_drop[olib_attr_dirty_idx(kind)]
                 } else {
                     0
                 }
-                let callee_drop = olib_attr_dirty_drop_mask(.Callee)
+                let callee_drop = d.attr_drop[olib_attr_dirty_idx(.Callee)]
                 let all: u64 = 0xFFFF_FFFF_FFFF_FFFF
                 let rem = seed.init_mask & (all ^ drop)
                 let need_callee = (rem & callee_drop) != 0
@@ -855,12 +827,12 @@ priv fn olib_driver_init_late_with_seed(mut d: ModuleDriver, m: backend.ir.Modul
     }
     fps_reset(mut d.pipe, clean_mask, seed.full_simplify_clean)
     d.pipe.early_untouched = untouched
-    d.pipe.early_ic_clean = attr_clean && (seed.init_mask & OLIB_SEED_IC_CLEAN) != 0
-    d.pipe.early_memcpy_clean = attr_clean && (seed.init_mask & OLIB_SEED_MEMCPY_RAN) != 0
-    // Require `.Dce` in `clean_mask` for `OLIB_SEED_CSE_RAN` so ThinLTO
+    d.pipe.early_ic_clean = attr_clean && (seed.init_mask & olib_pass_info(.InstCombine).seed_bit) != 0
+    d.pipe.early_memcpy_clean = attr_clean && (seed.init_mask & olib_pass_info(.MemcpyOpt).seed_bit) != 0
+    // Require `.Dce` in `clean_mask` for Cse's seed bit so ThinLTO
     // `run_post_early_module` attribute-dirty drops also clear `early_cse_clean`.
     let cse_seed = (clean_mask & olib_pass_bit(.Cse)) != 0 ||
-        ((seed.init_mask & OLIB_SEED_CSE_RAN) != 0 && (clean_mask & olib_pass_bit(.Dce)) != 0)
+        ((seed.init_mask & olib_pass_info(.Cse).seed_bit) != 0 && (clean_mask & olib_pass_bit(.Dce)) != 0)
     d.pipe.early_cse_clean = attr_clean && cse_seed
     if (clean_mask & olib_pass_bit(.CfgSimplify)) != 0 {
         d.pipe.flow_dirty = .Clean
@@ -888,7 +860,7 @@ priv fn olib_driver_init_late_func(mut d: ModuleDriver, m: backend.ir.Module, fi
 
 @inline(always)
 priv fn olib_should_run_ipcp(options: Options) -> bool {
-    options.level != .O1 && !options.skip_ipo_global
+    ipcp_level_enabled(options.level) && !options.skip_ipo_global
 }
 
 @inline(always)

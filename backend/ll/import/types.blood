@@ -2109,10 +2109,12 @@ priv struct LliLinkageVis {
     pub linkage: backend.ir.Linkage,
     pub hidden: bool,
     pub dso_local: bool,
+    pub appending: bool,
 }
 
-priv fn lli_parse_linkage_vis(mut cur: LliCursor) -> LliLinkageVis {
+priv fn lli_parse_linkage_vis(mut cur: LliCursor) -> LliLinkageVis fails { Error } {
     let link: backend.ir.Linkage = .External
+    let appending = false
     if lli_kind(cur, 0) == .Word {
         let lt = lli_tok(cur, 0)
         let ls = lt.start.to_u64()
@@ -2122,9 +2124,10 @@ priv fn lli_parse_linkage_vis(mut cur: LliCursor) -> LliLinkageVis {
         else if b0 == 'a' && lli_tok_eq(cur, lt, "available_externally") { link = .AvailableExternally; cur.pos += 1 }
         else if b0 == 'l' && lli_tok_eq(cur, lt, "linkonce_odr") { link = .LinkOnceOdr; cur.pos += 1 }
         else if b0 == 'l' && lli_tok_eq(cur, lt, "linkonce") { link = .LinkOnce; cur.pos += 1 }
-        else if (b0 == 'w' && lli_tok_eq(cur, lt, "weak")) || (b0 == 'c' && lli_tok_eq(cur, lt, "common")) { link = .Weak; cur.pos += 1 }
+        else if b0 == 'w' && lli_tok_eq(cur, lt, "weak") { link = .Weak; cur.pos += 1 }
+        else if b0 == 'c' && lli_tok_eq(cur, lt, "common") { fail lli_unsup(cur, "unsupported linkage 'common'") }
         else if b0 == 'w' && lli_tok_eq(cur, lt, "weak_odr") { link = .WeakOdr; cur.pos += 1 }
-        else if b0 == 'a' && lli_tok_eq(cur, lt, "appending") { link = .Internal; cur.pos += 1 }
+        else if b0 == 'a' && lli_tok_eq(cur, lt, "appending") { link = .Internal; appending = true; cur.pos += 1 }
         else if b0 == 'e' && lli_tok_eq(cur, lt, "external") { link = .External; cur.pos += 1 }
         else if b0 == 'e' && lli_tok_eq(cur, lt, "extern_weak") { link = .ExternWeak; cur.pos += 1 }
     }
@@ -2137,8 +2140,10 @@ priv fn lli_parse_linkage_vis(mut cur: LliCursor) -> LliLinkageVis {
     let hidden = false
     if lli_eat_kw(mut cur, "hidden") {
         hidden = true
+    } else if lli_is_kw(cur, 0, "protected") {
+        fail lli_unsup(cur, "unsupported visibility 'protected'")
     } else {
-        let _ = lli_eat_kw(mut cur, "default") || lli_eat_kw(mut cur, "protected")
+        let _ = lli_eat_kw(mut cur, "default")
     }
     let _ = lli_eat_kw(mut cur, "dllimport") || lli_eat_kw(mut cur, "dllexport")
     if lli_eat_kw(mut cur, "dso_local") {
@@ -2146,7 +2151,7 @@ priv fn lli_parse_linkage_vis(mut cur: LliCursor) -> LliLinkageVis {
     } else if lli_eat_kw(mut cur, "dso_preemptable") {
         dso_local = false
     }
-    LliLinkageVis { linkage: link, hidden, dso_local }
+    LliLinkageVis { linkage: link, hidden, dso_local, appending }
 }
 
 priv fn lli_is_x86_64_sysv(triple: str) -> bool {

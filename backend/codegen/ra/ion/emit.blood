@@ -105,6 +105,7 @@ priv struct IonEvacArgs {
     clob: PRegSet,
     cur_pt: u32,
     evac_base: u32,
+    kills_wide: bool,
 }
 
 priv fn ion_pick_evac_backup(
@@ -114,12 +115,15 @@ priv fn ion_pick_evac_backup(
     busy: RaBusy,
     args: IonEvacArgs,
     evac_reg_busy: PRegSet,
+    w_units: u8,
 ) -> PReg {
+    let avoid_low64 = args.kills_wide && w_units > 1
     let best = PReg.none()
     let best_score: i64 = 0
     for q in regs {
         if eb.live_reg[q.idx()] != NO_REG { continue }
         if busy.use_busy.has(q) || busy.def_busy.has(q) || busy.early_busy.has(q) || args.clob.has(q) { continue }
+        if avoid_low64 && env.low64_preserved.has(q) { continue }
         if evac_reg_busy.has(q) { continue }
         let fresh_cs = env.callee_saved.has(q) && !args.hint_used.has(q)
         if fresh_cs && eb.avoid_fresh_cs { continue }
@@ -151,7 +155,9 @@ priv fn ion_collect_evacs_for_class(
     for p in regs {
         let w = eb.live_reg[p.idx()]
         if w == NO_REG { continue }
-        let need = if busy.def_busy.has(p) || busy.early_busy.has(p) || args.clob.has(p) {
+        let wu = f.vreg_units[w.to_u64()]
+        let wide_hit = args.kills_wide && wu > 1 && env.low64_preserved.has(p)
+        let need = if busy.def_busy.has(p) || busy.early_busy.has(p) || args.clob.has(p) || wide_hit {
             true
         } else if busy.use_busy.has(p) {
             ra_use_owner(f, allocs, args.op_start, args.op_len, p) != w
@@ -159,12 +165,12 @@ priv fn ion_collect_evacs_for_class(
             false
         }
         if !need { continue }
-        let q = ion_pick_evac_backup(regs, env, eb, busy, args, evac_reg_busy)
+        let q = ion_pick_evac_backup(regs, env, eb, busy, args, evac_reg_busy, wu)
         if q.is_some() {
             evac_reg_busy.add(q)
             evacs.push(RaVRegLoc { vreg: w, loc: .Reg(q) })
         } else {
-            let u = ra_norm_units(f.vreg_units[w.to_u64()]).to_u32()
+            let u = ra_norm_units(wu).to_u32()
             evac_off = align_up_u32(evac_off, u)
             let slot = args.evac_base + evac_off
             evac_off += u
@@ -849,14 +855,38 @@ priv fn ion_emit_after_edits(
     }
 }
 
+@overflow(wrap)
+priv fn ion_cache_kill_wide(vreg_units: [u8], wide_clob: PRegSet, mut eb: IonEmitBlock) {
+    let wlo = wide_clob.lo & eb.cache_mask.lo
+    while wlo != 0 {
+        let tz = std.u64.trailing_zeros(wlo)
+        let cv = eb.cache_vreg[tz]
+        if cv != NO_REG && vreg_units[cv.to_u64()] > 1 {
+            ion_cache_clear(mut eb, PReg { id: tz.to_u8() })
+        }
+        wlo = wlo & (wlo - 1)
+    }
+    let whi = wide_clob.hi & eb.cache_mask.hi
+    while whi != 0 {
+        let tz = 64 + std.u64.trailing_zeros(whi)
+        let cv = eb.cache_vreg[tz]
+        if cv != NO_REG && vreg_units[cv.to_u64()] > 1 {
+            ion_cache_clear(mut eb, PReg { id: tz.to_u8() })
+        }
+        whi = whi & (whi - 1)
+    }
+}
+
 // Update the block-local reload cache after `cur_i` (caller guarantees `eb.has_spilled`).
 @overflow(wrap)
 priv fn ion_emit_update_cache(
     operands: [Operand],
+    vreg_units: [u8],
     cur_i: u64,
     os: u64,
     ol: u64,
     clob: PRegSet,
+    wide_clob: PRegSet,
     out: IonEmitOut,
     mut eb: IonEmitBlock,
 ) {
@@ -912,6 +942,9 @@ priv fn ion_emit_update_cache(
         }
         eb.cache_mask.lo = eb.cache_mask.lo & (kill_lo ^ 0xFFFF_FFFF_FFFF_FFFF)
         eb.cache_mask.hi = eb.cache_mask.hi & (kill_hi ^ 0xFFFF_FFFF_FFFF_FFFF)
+    }
+    if !wide_clob.is_empty() {
+        ion_cache_kill_wide(vreg_units, wide_clob, mut eb)
     }
     for k in 0..ol {
         let idx = os + k
@@ -984,6 +1017,7 @@ priv struct IonEmitRunView {
     float_regs: [PReg],
     int_mask: PRegSet,
     float_mask: PRegSet,
+    has_low64: bool,
 }
 
 @derive(Copy)
@@ -1022,7 +1056,7 @@ priv fn ion_emit_clobber_free_run(
     while cur_i < ie_ {
         if rv.dead_insts[cur_i] { break }
         let inst = rv.insts[cur_i]
-        if !rv.clobbers[inst.clobber.to_u64()].is_empty() { break }
+        if !rv.clobbers[inst.clobber.to_u64()].is_empty() || (rv.has_low64 && ra_call_kills_wide(inst.flags)) { break }
         let ol = inst.op_len.to_u64()
         if ol != 0 {
             let os = inst.op_start.to_u64()
@@ -1172,8 +1206,10 @@ priv fn ion_emit_inst(
     let os = inst.op_start.to_u64()
     let ol = inst.op_len.to_u64()
     let clob = rv.clobbers[inst.clobber.to_u64()]
+    let wide_clob = if rv.has_low64 { ra_call_wide_clobber(env, inst.flags) } else { PRegSet.empty() }
+    let kills_wide = !wide_clob.is_empty()
     let cur_pt = (cur_i * 2 + 1).to_u32()
-    if !clob.is_empty() {
+    if !clob.is_empty() || kills_wide {
         for k in 0..ol {
             let op = rv.operands[os + k]
             if op.kind == .Use {
@@ -1199,8 +1235,8 @@ priv fn ion_emit_inst(
     esc.evacs.clear()
     let evac_reg_busy = PRegSet.empty()
     let evac_off: u32 = 0
-    let dist_lo = (busy.def_busy.lo | busy.early_busy.lo | clob.lo) & esc.eb.live_mask.lo
-    let dist_hi = (busy.def_busy.hi | busy.early_busy.hi | clob.hi) & esc.eb.live_mask.hi
+    let dist_lo = (busy.def_busy.lo | busy.early_busy.lo | clob.lo | wide_clob.lo) & esc.eb.live_mask.lo
+    let dist_hi = (busy.def_busy.hi | busy.early_busy.hi | clob.hi | wide_clob.hi) & esc.eb.live_mask.hi
     let check_use_dist = (busy.use_busy.lo & esc.eb.live_mask.lo) != 0 || (busy.use_busy.hi & esc.eb.live_mask.hi) != 0
     let need_before = false
     let need_after = false
@@ -1254,6 +1290,7 @@ priv fn ion_emit_inst(
             clob,
             cur_pt,
             evac_base: spill.evac_base,
+            kills_wide,
         }
         if need_int_evac {
             ion_collect_evacs_for_class(
@@ -1281,7 +1318,7 @@ priv fn ion_emit_inst(
         ion_emit_after_edits(f, env, spill, cur_i, os, ol, mut esc, mut out)?
     }
     if esc.eb.has_spilled && (!esc.eb.cache_mask.is_empty() || has_spilled_op) {
-        ion_emit_update_cache(rv.operands, cur_i, os, ol, clob, out, mut esc.eb)
+        ion_emit_update_cache(rv.operands, rv.vreg_units, cur_i, os, ol, clob, wide_clob, out, mut esc.eb)
     }
     if has_def {
         ion_emit_record_defs(rv.operands, env, os, ol, cur_pt, mut esc.eb, mut out)
@@ -1699,9 +1736,11 @@ priv fn ion_emit_all(
         float_regs: pools.float_regs.view_of(),
         int_mask: pools.int_mask,
         float_mask: pools.float_mask,
+        has_low64: vmeta.has_low64,
     }
     let non_scratch_lo = out.non_scratch_lo
     let has_sad = spill.any_sad
+    let has_low64 = vmeta.has_low64
 
     for b in 0..n_blocks {
         let is_ = f.blocks[b].inst_start.to_u64()
@@ -1752,7 +1791,7 @@ priv fn ion_emit_all(
             let inst = insts[cur_i]
             // Drop dying Uses and emit consecutive clobber-free instructions
             // staying in distinct <64 home registers, unsharing once per run.
-            if !dead_insts[cur_i] && clobbers[inst.clobber.to_u64()].is_empty() {
+            if !dead_insts[cur_i] && clobbers[inst.clobber.to_u64()].is_empty() && !(has_low64 && ra_call_kills_wide(inst.flags)) {
                 if inst.op_len == 0 {
                     cur_i += 1
                     continue

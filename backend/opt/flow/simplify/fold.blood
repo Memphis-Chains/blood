@@ -1871,11 +1871,23 @@ priv fn cs_pair_cond_plan(cond1: backend.ir.ICond, c1bits: u64, cond2: backend.i
         }
         return .None
     }
-    if cond1.is_signed() != cond2.is_signed() {
-        return .None
-    }
     let .Some(b1) = cs_bound_of(cond1, c1bits, ty) else { return .None }
     let .Some(b2) = cs_bound_of(cond2, c2bits, ty) else { return .None }
+    let s1 = cond1.is_signed()
+    let s2 = cond2.is_signed()
+    let is_signed = s1
+    if s1 != s2 {
+        // Canonical sign-bit compares (x >=s 0, x <s 0) are exact unsigned
+        // half-range bounds (x <=u smax, x >=u smin), matching instcombine.
+        if s1 {
+            let .Some(u1) = opt_sign_zero_bound_as_unsigned(b1, ty) else { return .None }
+            b1 = u1
+        } else {
+            let .Some(u2) = opt_sign_zero_bound_as_unsigned(b2, ty) else { return .None }
+            b2 = u2
+        }
+        is_signed = false
+    }
     let is_lower1 = b1.0
     let val1 = b1.1
     let is_lower2 = b2.0
@@ -1885,7 +1897,7 @@ priv fn cs_pair_cond_plan(cond1: backend.ir.ICond, c1bits: u64, cond2: backend.i
     }
     let lo = if is_lower1 { val1 } else { val2 }
     let hi = if is_lower1 { val2 } else { val1 }
-    if cond1.is_signed() {
+    if is_signed {
         if ty.sext64(lo) > ty.sext64(hi) {
             return .None
         }

@@ -537,7 +537,8 @@ priv fn a64_tp_emit_int_ovf(
         .UMulOvf => .UMul,
         .SAddOvf => .SAdd,
         .SSubOvf => .SSub,
-        _ => .SMul,
+        .SMulOvf => .SMul,
+        _ => fail .Internal { item: "arm64 tpde", what: "unexpected op in int overflow emitter" },
     }
     let signed = match oop { .SAdd | .SSub | .SMul => true, _ => false }
     let (lhs, rhs) = a64_tp_ext_narrow_pair(mut ctx.enc, bit0, ty, signed, ra, rb)
@@ -567,7 +568,8 @@ priv fn a64_tp_emit_int_un(
                 .INeg => ctx.enc.v_neg(arr, d, ra),
                 .IAbs => ctx.enc.v_abs(arr, d, ra),
                 .Popcnt => a64_em_vec_popcnt(mut ctx.enc, arr, d, ra),
-                _ => a64_em_vec_bswap(mut ctx.enc, arr, d, ra),
+                .Bswap => a64_em_vec_bswap(mut ctx.enc, arr, d, ra),
+                _ => fail .Internal { item: "arm64 tpde", what: "unexpected op in vector int unary emitter" },
             }
             a64_tp_bind_fpr(mut ctx, rcv, d)
         } else {

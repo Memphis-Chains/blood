@@ -458,8 +458,6 @@ priv struct IcScratch {
     priv skip_memcmp: bool,
     priv no_memcmp: bool,
     priv inlined_memcmp: bool,
-    priv preds_from_flow: bool,
-    priv preds_token: u64,
     priv memo: IcMemo,
 }
 
@@ -505,8 +503,6 @@ priv fn ic_scratch_new() -> IcScratch {
         skip_memcmp: false,
         no_memcmp: false,
         inlined_memcmp: false,
-        preds_from_flow: false,
-        preds_token: 0,
         memo: ic_memo_new(),
     }
 }
@@ -1615,7 +1611,6 @@ priv fn ic_preds_has_backedge(rpo: Vec<backend.ir.BlockId>, memo: IcMemo, mut po
 
 priv fn ic_compute_rpo(f: backend.ir.Func, mut sc: IcScratch) {
     ic_compute_rpo_into(f, mut sc.rpo, mut sc.rpo_visited, mut sc.rpo_st, mut sc.rpo_si)
-    sc.preds_from_flow = false
     ic_memo_build_preds(f, sc.rpo, mut sc.memo)
     let has_be = sc.memo.preds_valid && ic_preds_has_backedge(sc.rpo, sc.memo, mut sc.rpo_si)
     sc.memo.has_backedge = has_be
@@ -1938,37 +1933,45 @@ priv fn ic_run_with_scratch(m: backend.ir.Module, mut f: backend.ir.Func, math_n
     out
 }
 
-priv fn run_instcombine_cached(m: backend.ir.Module, mut f: backend.ir.Func, math_no_errno: bool, ac: AnalysisCache, mut sc: IcScratch) -> PassOutcome {
+@inline(always)
+priv fn ic_swap_flow_preds(mut flow: backend.ir.FlowGraph, mut memo: IcMemo) {
+    std.mem.swap(mut flow.preds_off, mut memo.preds_off)
+    std.mem.swap(mut flow.preds_data, mut memo.preds_edge)
+}
+
+priv fn run_instcombine_cached(m: backend.ir.Module, mut f: backend.ir.Func, math_no_errno: bool, mut ac: AnalysisCache, mut sc: IcScratch) -> PassOutcome {
     let nb = f.blocks.len()
     if nb == 0 {
         sc.no_memcmp = false
         sc.inlined_memcmp = false
         return pass_outcome(false)
     }
-    // Instcombine never alters CFG structure; reuse cached FlowGraph RPO and preds when valid.
+    // Instcombine never alters CFG structure; reuse cached FlowGraph RPO and
+    // borrow its predecessor CSR in O(1) for the duration of the run so
+    // swapping scratch across distinct AnalysisCache instances cannot leak preds.
+    let borrowed_preds = false
     if olib_cache_flow_matches(ac, f) {
         ic_copy_rpo_from_flow(ac.flow, nb, mut sc)
-        let same_preds = sc.preds_from_flow &&
-            ac.cs_valid && ac.cs_token != 0 &&
-            sc.preds_token == ac.cs_token &&
-            sc.memo.preds_valid &&
-            sc.memo.preds_nb == nb &&
-            sc.memo.preds_ne == f.edges.len() &&
-            sc.memo.preds_flow_epoch == f.cfg_epoch
-        if !same_preds {
-            if nb > 1 && sc.rpo.len() > 1 && (ac.flow.term_mask & backend.ir.FLOW_HAS_NONENTRY_PARAMS) != 0 {
-                ic_memo_set_preds_from_flow(f, ac.flow, mut sc.memo)
-                sc.preds_from_flow = sc.memo.preds_valid
-                sc.preds_token = if ac.cs_valid { ac.cs_token } else { 0 }
-            } else {
-                sc.memo.preds_valid = false
-                sc.preds_from_flow = false
-            }
+        if sc.rpo.len() > 1 && ic_can_borrow_flow_preds(f, ac.flow) {
+            ic_swap_flow_preds(mut ac.flow, mut sc.memo)
+            sc.memo.preds_nb = nb
+            sc.memo.preds_ne = f.edges.len()
+            sc.memo.preds_flow_epoch = f.cfg_epoch
+            sc.memo.preds_valid = true
+            borrowed_preds = true
+        } else {
+            sc.memo.preds_valid = false
         }
         sc.memo.has_backedge = ac.flow.has_backedge && sc.memo.preds_valid
     } else {
         ic_compute_rpo(f, mut sc)
     }
     sc.skip_memcmp = (ac.feat_absent & OLIB_FEAT_MEMCMP) != 0
-    ic_run_with_scratch(m, mut f, math_no_errno, mut sc)
+    let out = ic_run_with_scratch(m, mut f, math_no_errno, mut sc)
+    if borrowed_preds {
+        ic_swap_flow_preds(mut ac.flow, mut sc.memo)
+        sc.memo.preds_valid = false
+        sc.memo.has_backedge = false
+    }
+    out
 }

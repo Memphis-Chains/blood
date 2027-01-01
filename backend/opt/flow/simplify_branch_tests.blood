@@ -1045,7 +1045,7 @@ test "CsUseBlk approx_hit survives invalidate and blocks convergence in cs_finis
     }
     let out_hit = cs_finish_run(mut ps.cs, mut ac, mut f, mut st, prep.meta_hit, .Clean)
     assert !out_hit.converged
-    assert !ps.cs.clean_valid && !ps.cs.clean_full
+    assert !ps.cs.cache.clean_valid && !ps.cs.cache.clean_full
 
     // cs_finish_run drops a surviving approx table and keeps out.converged false
     // for pipeline flow_dirty gates, while stamping cs clean when no sub-pass
@@ -1065,12 +1065,12 @@ test "CsUseBlk approx_hit survives invalidate and blocks convergence in cs_finis
     }
     let out_a = cs_finish_run(mut ps.cs, mut ac, mut f, mut st_a, prep_a.meta_hit, .Deferred)
     assert !out_a.converged && st_a.dirty.ub
-    assert !ps.cs.sc.ub.valid && ps.cs.clean_valid && !ps.cs.clean_full
+    assert !ps.cs.sc.ub.valid && ps.cs.cache.clean_valid && !ps.cs.cache.clean_full
 
     // A subsequent cached .Light run starts clean and converges.
     let out_ok = run_cfg_simplify_cached(mut f, .Light, mut ac, mut ps.cs)
     assert !out_ok.changed && out_ok.converged
-    assert ps.cs.clean_valid && !ps.cs.clean_full
+    assert ac.cs_cache.clean_valid && !ac.cs_cache.clean_full
 }
 
 test "CsUseBlk bounds checks ignore stale tail entries past ub.nv" {
@@ -1172,10 +1172,11 @@ test "cfg_simplify retries empty-jump threading after approx use_blk blocks it" 
     cs_compute_use_blk(mut f, ac.flow, mut ps.cs.sc.ub)
     ps.cs.sc.ub.blk[v.idx()] = CS_UB_MULTI
     cs_ub_stamp_approx(mut ps.cs.sc.ub, f)
+    cs_checkin(mut ps.cs, mut ac)
 
     let r1 = run_cfg_simplify_cached(mut f, .Light, mut ac, mut ps.cs)
     assert !r1.changed && !r1.converged
-    assert !ps.cs.clean_valid && !ps.cs.sc.ub.valid
+    assert !ac.cs_cache.clean_valid && !ac.cs_cache.ub.valid
     assert csw14_in_emit_order(f, b_join)
 
     let r2 = run_cfg_simplify_cached(mut f, .Light, mut ac, mut ps.cs)
@@ -1581,7 +1582,7 @@ priv fn csw_branch_func(sig: backend.ir.SigId, kind: CswProbeKind) -> backend.ir
     f
 }
 
-test "SimplifyFlow isolates cs_token and cs_gen across shared AnalysisCache" {
+test "AnalysisCache owns SimplifyCache across shared scratch instances" {
     let m = backend.ir.Module.new("cs_shared_cache")
     let sig = m.add_sig(backend.ir.Sig.simple(.C, [.I1, .I64, .I64, .Ptr], [.I64]))
     let f = csw_branch_func(sig, .Clean)
@@ -1591,44 +1592,46 @@ test "SimplifyFlow isolates cs_token and cs_gen across shared AnalysisCache" {
     let cs_a = simplify_flow_new()
     let cs_b = simplify_flow_new()
 
-    // First instance claims token 1 and records full cleanliness.
+    // First run binds ac.cs_cache to ac.gen, records full cleanliness, and leaves cs_a clear.
     let out_a = run_cfg_simplify_cached(mut f, .Full, mut ac, mut cs_a)
     assert !out_a.changed
-    let tok_a = cs_a.cs_token
-    assert tok_a == 1 && ac.cs_valid && ac.cs_token == tok_a && cs_a.cs_gen == ac.gen
-    assert cs_a.meta_valid && cs_a.clean_valid && cs_a.clean_full
+    assert cs_cache_is_live(ac)
+    assert ac.cs_cache.meta_valid && ac.cs_cache.clean_valid && ac.cs_cache.clean_full
+    assert !cs_a.cache.meta_valid && !cs_a.cache.clean_valid && !cs_a.cache.clean_full
 
-    // Re-syncing the active owner preserves its stamps and token.
+    // Re-syncing the active scratch preserves ac's cached stamps.
     cs_sync(mut cs_a, mut ac)
-    assert cs_a.cs_token == tok_a && cs_a.meta_valid && cs_a.clean_valid
+    assert cs_cache_is_live(ac) && ac.cs_cache.meta_valid && ac.cs_cache.clean_valid
 
-    // Second instance sharing the same cache acquires a distinct token.
+    // Second scratch sharing the same cache reuses ac's state directly.
     let out_b = run_cfg_simplify_cached(mut f, .Light, mut ac, mut cs_b)
     assert !out_b.changed
-    let tok_b = cs_b.cs_token
-    assert tok_b == 2 && tok_b != tok_a && ac.cs_token == tok_b && cs_b.cs_gen == ac.gen
-    assert cs_b.meta_valid && cs_b.clean_valid && !cs_b.clean_full
+    assert cs_cache_is_live(ac)
+    assert ac.cs_cache.meta_valid && ac.cs_cache.clean_valid && ac.cs_cache.clean_full
+    assert !cs_b.cache.meta_valid && !cs_b.cache.clean_valid && !cs_b.cache.clean_full
 
-    // Returning to cs_a detects the token mismatch and invalidates its cached state.
+    // Returning to cs_a clears any ephemeral scratch flags without disturbing ac.
+    cs_a.cache.meta_valid = true
+    cs_a.cache.clean_valid = true
+    cs_a.cache.eo_clean = true
+    cs_a.cache.merge_clean = true
     cs_sync(mut cs_a, mut ac)
-    assert !cs_a.meta_valid && !cs_a.clean_valid && !cs_a.clean_full
-    assert !cs_a.eo_clean && !cs_a.merge_clean
-    assert cs_a.cs_token == 3 && ac.cs_token == 3 && cs_a.cs_gen == ac.gen
-    assert cs_b.cs_token == tok_b
+    assert !cs_a.cache.meta_valid && !cs_a.cache.clean_valid && !cs_a.cache.clean_full
+    assert !cs_a.cache.eo_clean && !cs_a.cache.merge_clean
+    assert cs_cache_is_live(ac) && ac.cs_cache.meta_valid && ac.cs_cache.clean_valid
 
-    // Generation mismatch invalidates even when cs_valid and cs_token still match.
+    // Generation mismatch invalidates ac.cs_cache even when cs_valid is still true.
     let _ = run_cfg_simplify_cached(mut f, .Full, mut ac, mut cs_a)
-    assert cs_a.meta_valid && cs_a.clean_valid
+    assert ac.cs_cache.meta_valid && ac.cs_cache.clean_valid
     let prev_gen = ac.gen
-    let prev_tok = cs_a.cs_token
     ac.invalidate_all()
-    ac.stamp_cs(prev_tok)
-    assert ac.gen != prev_gen
+    ac.cs_valid = true
+    assert ac.gen != prev_gen && !cs_cache_is_live(ac)
     cs_sync(mut cs_a, mut ac)
-    assert !cs_a.meta_valid && !cs_a.clean_valid && !cs_a.clean_full
-    assert cs_a.cs_gen == ac.gen && cs_a.cs_token != prev_tok
+    assert !ac.cs_cache.meta_valid && !ac.cs_cache.clean_valid && !ac.cs_cache.clean_full
+    assert cs_cache_is_live(ac)
 
-    // Same-shape, same-epoch function still folds when cs_b intervened on ac.
+    // Same-shape, same-epoch function still folds after flow invalidation.
     ac.reset_func()
     let f_clean = csw_branch_func(sig, .Clean)
     let f_fold = csw_branch_func(sig, .ConstBrIf)
@@ -1638,19 +1641,14 @@ test "SimplifyFlow isolates cs_token and cs_gen across shared AnalysisCache" {
     assert f_clean.insts.len() == f_fold.insts.len()
     assert f_clean.val_ty.len() == f_fold.val_ty.len()
     let out_clean = run_cfg_simplify_cached(mut f_clean, .Full, mut ac, mut cs_a)
-    assert !out_clean.changed && cs_a.clean_valid
+    assert !out_clean.changed && ac.cs_cache.clean_valid
     cs_sync(mut cs_b, mut ac)
-    assert ac.cs_token != cs_a.cs_token
+    assert cs_cache_is_live(ac)
     ac.invalidate_flow()
+    assert !ac.cs_cache.meta_valid && !ac.cs_cache.clean_valid
     let out_fold = run_cfg_simplify_cached(mut f_fold, .Full, mut ac, mut cs_a)
     assert out_fold.changed
     assert cs_test_verify_ok(m, f_fold)
-
-    // Token wrap-around skips 0.
-    cs_a.cs_token = 0xFFFF_FFFF_FFFF_FFFF
-    ac.stamp_cs(0xFFFF_FFFF_FFFF_FFFE)
-    cs_sync(mut cs_a, mut ac)
-    assert cs_a.cs_token == 1 && ac.cs_token == 1
 }
 
 test "BranchesOnly probe matches simplify outcome with and without cached flow" {
@@ -1727,7 +1725,7 @@ test "BranchesOnly probe matches simplify outcome with and without cached flow" 
     let ac_t = AnalysisCache.new()
     let cs_t = simplify_flow_new()
     let warm = run_cfg_simplify_cached(mut ft, .Light, mut ac_t, mut cs_t)
-    assert !warm.changed && cs_t.meta_valid
+    assert !warm.changed && ac_t.cs_cache.meta_valid
     assert !cs_branches_probe(ft, ac_t, mut cs_t)
 
     ft.insts[trap_iid.idx()].a = k0.id
@@ -1793,7 +1791,7 @@ b7():
     let ac = AnalysisCache.new()
     let ps = PassScratch.new()
     let r1 = run_cfg_simplify_cached(mut f, .Light, mut ac, mut ps.cs)
-    assert r1.changed && ps.cs.clean_valid
+    assert r1.changed && ac.cs_cache.clean_valid
     assert cs_test_verify_ok(m, f)
     assert jtt_term(f, f.entry).op == .BrIf
     assert !csw14_in_emit_order(f, backend.ir.BlockId.from_idx(3))
@@ -1861,7 +1859,7 @@ b7():
     let ac = AnalysisCache.new()
     let ps = PassScratch.new()
     let r1 = run_cfg_simplify_cached(mut f, .Light, mut ac, mut ps.cs)
-    assert r1.changed && ps.cs.clean_valid
+    assert r1.changed && ac.cs_cache.clean_valid
     assert cs_test_verify_ok(m, f)
     let term = jtt_term(f, f.entry)
     assert term.op == .Switch

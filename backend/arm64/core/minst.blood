@@ -1400,7 +1400,6 @@ priv fn a64_vo_check_flags_clobber(
     clobbers: [backend.codegen.PRegSet],
     mi: MInst,
     ri: backend.codegen.RaInst,
-    has_vec128: bool,
     ii: u64,
 ) fails { backend.codegen.Error } {
     let ctrl_mask: u8 = backend.codegen.RA_INST_BRANCH | backend.codegen.RA_INST_RET | backend.codegen.RA_INST_CALL | backend.codegen.RA_INST_CALL_FULL_VEC
@@ -1420,8 +1419,7 @@ priv fn a64_vo_check_flags_clobber(
                 if ri.clobber == 0 {
                     fail a64_vo_fail_inst(ii, "call missing clobber set")
                 }
-                let want = if has_vec128 { call_clobbers_all_fpr() } else { aapcs_call_clobbers() }
-                if !cs.contains_all(want) {
+                if !cs.contains_all(aapcs_call_clobbers()) {
                     fail a64_vo_fail_inst(ii, "call clobber set is missing AAPCS64 caller-saved registers")
                 }
             } else if ri.flags == full_vec_call {
@@ -1442,8 +1440,7 @@ priv fn a64_vo_check_flags_clobber(
             if ri.clobber == 0 {
                 fail a64_vo_fail_inst(ii, "call missing clobber set")
             }
-            let want = if has_vec128 { call_clobbers_all_fpr() } else { aapcs_call_clobbers() }
-            if !cs.contains_all(want) {
+            if !cs.contains_all(aapcs_call_clobbers()) {
                 fail a64_vo_fail_inst(ii, "indirect call clobber set is missing AAPCS64 caller-saved registers")
             }
         }
@@ -1509,7 +1506,6 @@ priv fn verify_lowered_operands(lf: LoweredFunc) fails { backend.codegen.Error }
     let nops = ops.len()
     let clobbers = lf.ra.clobbers.view_of()
     let vcls = lf.ra.vreg_class.view_of()
-    let has_vec128 = lf.has_vec128
     for ii in 0..ni {
         let mi = minsts[ii]
         let ri = rinsts[ii]
@@ -1605,7 +1601,7 @@ priv fn verify_lowered_operands(lf: LoweredFunc) fails { backend.codegen.Error }
                 a64_vo_check_ccmp(vcls, ops[st..(st + eff_len)], mi, ii)?
             }
         }
-        a64_vo_check_flags_clobber(clobbers, mi, ri, has_vec128, ii)?
+        a64_vo_check_flags_clobber(clobbers, mi, ri, ii)?
     }
 }
 
@@ -1638,7 +1634,6 @@ priv struct LoweredFunc {
     pub va_named_gp: u8,
     pub va_named_fp: u8,
     pub has_returns_twice: bool,
-    pub has_vec128: bool,
     pub opt_size: bool,
     pub min_size: bool = false,
     pub real_pgo: bool = false,

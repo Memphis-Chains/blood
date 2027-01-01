@@ -131,6 +131,32 @@ priv fn ra_norm_units(u: u8) -> u8 {
     }
 }
 
+/// Return true when a call instruction clobbers the upper bits (beyond 1 unit)
+/// of `RegEnv.low64_preserved`.
+@inline(always)
+priv fn ra_call_kills_wide(flags: u8) -> bool {
+    (flags & (RA_INST_CALL | RA_INST_CALL_FULL_VEC)) == RA_INST_CALL
+}
+
+/// Return `env.low64_preserved` when `flags` is a call that clobbers upper
+/// bits (beyond 1 unit), or an empty set otherwise.
+@inline(always)
+priv fn ra_call_wide_clobber(env: RegEnv, flags: u8) -> PRegSet {
+    if !env.low64_preserved.is_empty() && ra_call_kills_wide(flags) {
+        env.low64_preserved
+    } else {
+        PRegSet.empty()
+    }
+}
+
+/// Return true when any vreg in `vreg_units` is wider than 1 unit (64 bits).
+priv fn ra_has_wide_vreg(vreg_units: [u8]) -> bool {
+    for u in vreg_units {
+        if u > 1 { return true }
+    }
+    false
+}
+
 @inline(always)
 priv fn ra_is_scratch(env: RegEnv, p: PReg) -> bool {
     if env.int_scratch.is_some() && p == env.int_scratch { return true }
@@ -845,6 +871,7 @@ priv fn ra_assign_fixed(
     op_start: u64,
     op_len: u64,
     clob: PRegSet,
+    wide_clob: PRegSet,
     item: str,
     mut allocs: Vec<Loc>,
     mut busy: RaBusy,
@@ -883,7 +910,7 @@ priv fn ra_assign_fixed(
                     if busy.use_busy.has(p) || busy.def_busy.has(p) {
                         fail .Internal { item: item.clone(), what: "Fixed EarlyDef conflicts with Use or Def" }
                     }
-                    if clob.has(p) {
+                    if clob.has(p) || (!wide_clob.is_empty() && wide_clob.has(p) && f.vreg_units[op.vreg.idx()] > 1) {
                         fail .Internal { item: item.clone(), what: "Fixed EarlyDef is in clobber set" }
                     }
                     allocs[op_start + k] = .Reg(p)

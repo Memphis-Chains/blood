@@ -451,18 +451,25 @@ pub fn thinlto_apply_with_summaries(
         if summaries[si].shard_idx.to_u64() != si {
             fail Error { pass: "thinlto", func: "", msg: "summary shard_idx does not match module index" }
         }
+        if summaries[si].level != policy.level {
+            fail Error { pass: "thinlto", func: "", msg: "summary level does not match policy level" }
+        }
     }
 
     let index = tl_build_index(summaries)?
     tl_mark_global_func_aliases(modules.view_of(), mut index)
-    tl_restore_false_zero_pgo(mut modules, index)
+    let allow_imports = policy.max_shard_import_insts > 0 && policy.max_depth > 0
+    let do_internalize = policy.whole_program && policy.allow_internalize
+    if allow_imports || policy.propagate_attrs || policy.allow_custom_cc || do_internalize {
+        tl_restore_false_zero_pgo(mut modules, index)
+    }
 
     let rej = tl_empty_rejects()
     let plans: Vec<Vec<TlImportItem>> = Vec.with_capacity<Vec<TlImportItem>>(n)
     for si in 0..n {
         plans.push(tl_plan_shard(summaries, index, si, policy, mut rej))
     }
-    let orig_ext_ref: Option<Vec<bool>> = if policy.whole_program && !index.funcs.is_empty() {
+    let orig_ext_ref: Option<Vec<bool>> = if do_internalize && !index.funcs.is_empty() {
         tl_collect_orig_ext_ref(modules.view_of(), summaries, index)
     } else {
         .None
@@ -519,14 +526,16 @@ pub fn thinlto_apply_with_summaries(
     let propagated_funcs: u64 = 0
     let propagated_params: u64 = 0
     let propagated_globals: u64 = 0
-    for si in 0..n {
-        let (pf, pp, pg) = tl_propagate_attrs(mut modules[si], si.to_u32(), summaries, index, policy.whole_program)
-        if pf > 0 || pp > 0 {
-            attr_dirty[si] = true
+    if policy.propagate_attrs {
+        for si in 0..n {
+            let (pf, pp, pg) = tl_propagate_attrs(mut modules[si], si.to_u32(), summaries, index, policy.whole_program)
+            if pf > 0 || pp > 0 {
+                attr_dirty[si] = true
+            }
+            propagated_funcs += pf
+            propagated_params += pp
+            propagated_globals += pg
         }
-        propagated_funcs += pf
-        propagated_params += pp
-        propagated_globals += pg
     }
 
     let promoted_cold: u64 = 0
@@ -549,11 +558,11 @@ pub fn thinlto_apply_with_summaries(
         for i in 0..dirty_shards.len() {
             attr_dirty[dirty_shards[i].to_u64()] = true
         }
-        if !home_closed.is_empty() {
+        if policy.allow_ipcp && !home_closed.is_empty() {
             tl_run_home_closed_ipcp(mut modules, index, home_closed.view_of(), mut attr_dirty)
         }
     }
-    if policy.whole_program {
+    if do_internalize {
         tl_internalize_hidden_globals(mut modules, mut attr_dirty)
     }
 

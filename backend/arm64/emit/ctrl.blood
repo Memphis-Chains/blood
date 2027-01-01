@@ -36,6 +36,7 @@ priv fn a64_em_is_hot_backedge(lf: LoweredFunc, b: u64, s: u64) -> bool {
 }
 
 priv const A64_TRAMP_SCAN_MAX: u64 = 32
+priv const A64_JUMP_HOP_LIMIT: u64 = 4
 // Exact max emitted bytes for one `a64_em_edit` (4-insn `mov_imm64` + 1-insn
 // `ldr_reg`/`str_reg`/`fmov_from_gpr`/`add_ext`).
 priv const A64_EDIT_MAX_BYTES: u64 = 20
@@ -156,11 +157,11 @@ priv fn a64_em_classify_triv_blks(lf: LoweredFunc, res: backend.codegen.RaResult
     out
 }
 
-/// Follow up to 4 trivial no-op-edit unconditional `.Jump` blocks with matching
-/// frame state, stopping on cycles or entry/shrink-wrap-skipped blocks.
+/// Follow up to `A64_JUMP_HOP_LIMIT` trivial no-op-edit unconditional `.Jump` blocks
+/// with matching frame state, stopping on cycles or entry/shrink-wrap-skipped blocks.
 priv fn a64_em_follow_jumps(st: A64EmitState, start_blk: u64) -> u64 {
     let cur = start_blk
-    for _ in 0..4 {
+    for _ in 0..A64_JUMP_HOP_LIMIT {
         if cur == 0 || cur >= st.triv_blk.len() || !a64_em_blk_same_frame(st, cur) { break }
         let .Jump(nxt_u) = st.triv_blk[cur] else { break }
         let nxt = nxt_u.to_u64()
@@ -847,7 +848,7 @@ priv fn a64_em_edits_max_bytes(lf: LoweredFunc, edits: [backend.codegen.Edit], s
 }
 
 /// True when an edge from `b` may inline a `.Ret`/`.ZeroRet` epilogue (or hits
-/// a >4-hop trivial `.Jump` chain, unpopulated `triv_blk`, or `cold_wrap`).
+/// a `> A64_JUMP_HOP_LIMIT`-hop trivial `.Jump` chain, unpopulated `triv_blk`, or `cold_wrap`).
 priv fn a64_em_blk_may_inline_ret(st: A64EmitState, lf: LoweredFunc, b: u64) -> bool {
     if b < st.cold_wrap.len() && st.cold_wrap[b] { return true }
     let tb = st.triv_blk.view_of()
@@ -855,7 +856,7 @@ priv fn a64_em_blk_may_inline_ret(st: A64EmitState, lf: LoweredFunc, b: u64) -> 
     for su in lf.ra.blocks[b].succs.view_of() {
         let s = su.to_u64()
         let cur = s
-        let hit = for _ in 0..5 {
+        let hit = for _ in 0..(A64_JUMP_HOP_LIMIT + 1) {
             if cur >= ntb || (st.exits.epi_blk != 0xFFFF_FFFF && cur == st.exits.epi_blk.to_u64()) { break true }
             match tb[cur] {
                 .Ret | .ZeroRet => break true,
@@ -1007,10 +1008,11 @@ priv fn a64_em_build_blk_est(
                         hot_tramp_bytes += eb + 8
                     }
                     // At most one trampoline is placed inline before any block;
-                    // credit `s` and every trivial jump-chain hop (up to 4) so
-                    // `cold_wrap` frame-state changes cannot miss the target.
+                    // credit `s` and every trivial jump-chain hop (up to
+                    // `A64_JUMP_HOP_LIMIT`) so `cold_wrap` frame-state changes
+                    // cannot miss the target.
                     let cur = s
-                    for _ in 0..5 {
+                    for _ in 0..(A64_JUMP_HOP_LIMIT + 1) {
                         if cur < nb && eb > in_edge[cur] {
                             in_edge[cur] = eb
                         }

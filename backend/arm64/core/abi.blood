@@ -18,10 +18,6 @@ priv struct AbiSig {
     pub num_fpr_args: u8,
     /// True if parameter 0 is `sret` (address passed in X8).
     pub has_sret: bool,
-    /// True if any parameter is a 128-bit vector (V-register class).
-    pub has_vec_arg: bool,
-    /// True if any return value is a 128-bit vector (V-register class).
-    pub has_vec_ret: bool,
     pub variadic: bool,
     pub cc: backend.ir.CallConv,
 }
@@ -31,11 +27,6 @@ priv fn ty_reg_class(ty: backend.ir.Ty) -> backend.codegen.RegClass { backend.co
 
 @inline(always)
 priv fn ty_units(ty: backend.ir.Ty) -> u8 { backend.codegen.ty_units(ty) }
-
-/// Return true if `ty` is a 128-bit vector (the native AArch64 NEON width).
-priv fn ty_is_vec128(ty: backend.ir.Ty) -> bool {
-    ty.is_vec() && ty.bytes() == 16
-}
 
 priv fn a64_abi_check_ty(ty: backend.ir.Ty) -> u32 fails { backend.codegen.Error } {
     backend.codegen.check_abi_arg_ty(ty, "arm64 abi", "")?
@@ -137,8 +128,6 @@ priv fn a64_abi_classify_params(
     let stack_off: u64 = 0
     let named_stack_off: u64 = 0
     let has_sret = false
-    let has_vec_arg = false
-    let has_vec_ret = false
     let is_darwin = os == .Darwin
 
     let i: u64 = 0
@@ -186,7 +175,6 @@ priv fn a64_abi_classify_params(
             let ty = p0.ty
             let b = a64_abi_check_ty(ty)?
             if ty.is_float() || ty.is_vec() {
-                if ty.is_vec() { has_vec_arg = true }
                 if is_var && is_darwin {
                     // Apple ARM64: unnamed variadic arguments always go on the
                     // stack, 8-byte aligned (16 bytes for a 128-bit vector).
@@ -238,7 +226,6 @@ priv fn a64_abi_classify_params(
                 let eb = a64_abi_check_ty(pk.ty)?
                 if eb > max_elem_b { max_elem_b = eb }
                 if pk.ty.is_float() || pk.ty.is_vec() {
-                    if pk.ty.is_vec() { has_vec_arg = true }
                     need_f += 1
                 } else {
                     need_g += 1
@@ -338,7 +325,6 @@ priv fn a64_abi_classify_params(
             if cc == .Internal {
                 fail .Unsupported { item: "arm64 abi", what: "CallConv.Internal preserves Q0..Q29 and cannot return float/vector values" }
             }
-            if ty.is_vec() { has_vec_ret = true }
             if rfi >= max_fpr_ret {
                 fail .Unsupported { item: "arm64 abi", what: "too many float/vector return values" }
             }
@@ -365,8 +351,6 @@ priv fn a64_abi_classify_params(
         num_gpr_args: num_gpr,
         num_fpr_args: num_fpr,
         has_sret,
-        has_vec_arg,
-        has_vec_ret,
         variadic,
         cc,
     }

@@ -948,11 +948,11 @@ test "olib_attr_dirty_drop_mask matches exact nesting and keeps OLIB_SEED_UNTOUC
     let callee = olib_attr_dirty_drop_mask(.Callee)
     let post_early = olib_attr_dirty_drop_mask(.PostEarly)
 
-    let want_mem = OLIB_SEED_ATTR_BITS | olib_pass_bit(.Cse) | olib_pass_bit(.MemcpyOpt)
+    let want_mem = GT_SEED_ATTR_BITS | olib_pass_bit(.Cse) | olib_pass_bit(.MemcpyOpt)
     let want_callee = want_mem | olib_pass_bit(.Dce)
     let want_post = want_callee | olib_pass_bit(.InstCombine) | olib_pass_bit(.Prove)
 
-    assert self_other == OLIB_SEED_ATTR_BITS
+    assert self_other == GT_SEED_ATTR_BITS
     assert self_mem == want_mem
     assert callee == want_callee
     assert post_early == want_post
@@ -964,8 +964,8 @@ test "olib_attr_dirty_drop_mask matches exact nesting and keeps OLIB_SEED_UNTOUC
     let kept = OLIB_SEED_UNTOUCHED | olib_pass_bit(.Sroa) | olib_pass_bit(.CfgSimplify) |
         olib_pass_bit(.Sccp) | olib_pass_bit(.Tre) | olib_pass_bit(.InlineMemcmp)
     assert (post_early & kept) == 0
-    assert (OLIB_SEED_PASS_MASK & (OLIB_SEED_UNTOUCHED | OLIB_SEED_ATTR_BITS)) == 0
-    assert (OLIB_SEED_PASS_MASK | OLIB_SEED_UNTOUCHED | OLIB_SEED_ATTR_BITS) == 0xFFFF_FFFF_FFFF_FFFF
+    assert (OLIB_SEED_PASS_MASK & (OLIB_SEED_UNTOUCHED | GT_SEED_ATTR_BITS)) == 0
+    assert (OLIB_SEED_PASS_MASK | OLIB_SEED_UNTOUCHED | GT_SEED_ATTR_BITS) == 0xFFFF_FFFF_FFFF_FFFF
     let one: u64 = 1
     let all_passes: u64 = (one << PASS_COUNT) - 1
     assert (all_passes & OLIB_SEED_PASS_MASK) == all_passes

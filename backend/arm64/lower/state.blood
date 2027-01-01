@@ -240,7 +240,6 @@ priv struct A64LowerState {
     pub has_va_start: bool,
     pub has_dyn_alloca: bool,
     pub has_returns_twice: bool,
-    pub has_vec128: bool,
     pub has_idx_ptradd: bool,
 }
 
@@ -381,7 +380,6 @@ priv fn a64_lo_emit5(
 }
 
 priv fn a64_lo_new_vr(mut lc: A64LowerState, ty: backend.ir.Ty) -> backend.codegen.VReg {
-    if ty_is_vec128(ty) { lc.has_vec128 = true }
     lc.ra.new_vreg(ty_reg_class(ty), ty_units(ty))
 }
 

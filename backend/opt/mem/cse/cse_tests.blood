@@ -9,7 +9,7 @@ priv fn cse_t_run(m: backend.ir.Module, mut f: backend.ir.Func) -> bool {
 priv fn cse_t_run_ic(m: backend.ir.Module, mut f: backend.ir.Func) -> bool {
     let ac = AnalysisCache.new()
     let sc = ic_scratch_new()
-    run_instcombine_cached(m, mut f, false, ac, mut sc).changed
+    run_instcombine_cached(m, mut f, false, mut ac, mut sc).changed
 }
 
 priv fn cse_t_ok(m: backend.ir.Module, f: backend.ir.Func) -> bool {

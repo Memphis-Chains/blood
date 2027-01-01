@@ -1873,6 +1873,7 @@ priv fn a64_lo_match_select_clamp_zero(
     }
     let .Some(niid) = a64_lo_def_inst(f, nz_val) else { return .None }
     let ni = f.insts[niid.idx()]
+    if ni.op != .SExt && ni.op != .ZExt { return .None }
     if ni.a == backend.ir.NONE { return .None }
     let src = backend.ir.Val { id: ni.a }
     if f.ty_of(src) != cty || a64_lo_vr(lc, src).id != xvr.id { return .None }

@@ -214,15 +214,12 @@ priv fn ic_icmp_bound(f: backend.ir.Func, v: backend.ir.Val, join: IcBoundJoin) 
     }
 }
 
-priv fn ic_bound_sign_zero_as_unsigned(b: IcBound, xt: backend.ir.Ty, mask: u64) -> IcBound {
+priv fn ic_bound_sign_zero_as_unsigned(b: IcBound, xt: backend.ir.Ty) -> IcBound {
     if !b.is_signed { return b }
-    if b.is_lower && b.raw == 0 {
-        return IcBound { is_lower: false, is_signed: false, raw: ic_max_raw(xt), x: b.x }
+    let .Some((is_lower, raw)) = opt_sign_zero_bound_as_unsigned((b.is_lower, b.raw), xt) else {
+        return b
     }
-    if !b.is_lower && b.raw == mask {
-        return IcBound { is_lower: true, is_signed: false, raw: ic_min_raw(xt), x: b.x }
-    }
-    b
+    IcBound { is_lower, is_signed: false, raw, x: b.x }
 }
 
 @overflow(wrap)
@@ -240,8 +237,8 @@ priv fn ic_try_range_cmp(mut f: backend.ir.Func, blk: backend.ir.BlockId, id: ba
         // Canonical sign-bit compares (x >=s 0, x <s 0) are exact unsigned
         // half-range bounds (x <=u SMAX, x >=u SMIN), so merge mixed pairs
         // such as ASCII (0x20..0x80) and UTF-8 continuation (0x80..0xC0).
-        ba = ic_bound_sign_zero_as_unsigned(ba, xt, mask)
-        bb = ic_bound_sign_zero_as_unsigned(bb, xt, mask)
+        ba = ic_bound_sign_zero_as_unsigned(ba, xt)
+        bb = ic_bound_sign_zero_as_unsigned(bb, xt)
     }
     if ba.is_signed != bb.is_signed || ba.is_lower == bb.is_lower { return false }
     let lo: u64 = if ba.is_lower { ba.raw } else { bb.raw }
@@ -344,51 +341,20 @@ priv fn ic_has_non_entry_param(f: backend.ir.Func, rpo: Vec<backend.ir.BlockId>)
     false
 }
 
-// Snapshot reachable predecessor edges from an already-valid FlowGraph once
-// before `ic_run_with_scratch` starts. Never compute predecessors lazily inside
-// the block scan: `ic_stream_tail` temporarily truncates the active block's
-// terminator out of `f.blocks[bi].insts`.
-priv fn ic_memo_set_preds_from_flow(f: backend.ir.Func, flow: backend.ir.FlowGraph, mut memo: IcMemo) {
-    memo.preds_valid = false
+// Checks whether an already-valid FlowGraph's predecessor CSR may be borrowed
+// into `IcMemo` before `ic_run_with_scratch` starts. Never compute predecessors
+// lazily inside the block scan: `ic_stream_tail` temporarily truncates the
+// active block's terminator out of `f.blocks[bi].insts`.
+@inline(always)
+priv fn ic_can_borrow_flow_preds(f: backend.ir.Func, flow: backend.ir.FlowGraph) -> bool {
     let nb = f.blocks.len()
     if nb <= 1 || nb > IC_KB_MAX_PRED_BLOCKS || flow.rpo.len() <= 1 || f.entry.is_none() {
-        return
+        return false
     }
-    let noff = nb + 1
-    if flow.preds_off.len() != noff { return }
-    let ndata = flow.preds_data.len()
-    if flow.preds_off[nb].to_u64() > ndata { return }
-    if !ic_has_non_entry_param(f, flow.rpo) { return }
-    let po = flow.preds_off.view_of()
-    let old_off = memo.preds_off.len()
-    let ko = if old_off < noff { old_off } else { noff }
-    if ko > 0 {
-        let dst: [u32] = memo.preds_off.slice_mut(0, ko)
-        for i in 0..ko { dst[i] = po[i] }
-    }
-    if old_off > noff {
-        memo.preds_off.truncate(noff)
-    } else if old_off < noff {
-        memo.preds_off.reserve(noff - old_off)
-        for i in old_off..noff { memo.preds_off.push(po[i]) }
-    }
-    let pd = flow.preds_data.view_of()
-    let old_edge = memo.preds_edge.len()
-    let ke = if old_edge < ndata { old_edge } else { ndata }
-    if ke > 0 {
-        let dst: [backend.ir.PredEdge] = memo.preds_edge.slice_mut(0, ke)
-        for i in 0..ke { dst[i] = pd[i] }
-    }
-    if old_edge > ndata {
-        memo.preds_edge.truncate(ndata)
-    } else if old_edge < ndata {
-        memo.preds_edge.reserve(ndata - old_edge)
-        for i in old_edge..ndata { memo.preds_edge.push(pd[i]) }
-    }
-    memo.preds_nb = nb
-    memo.preds_ne = f.edges.len()
-    memo.preds_flow_epoch = f.cfg_epoch
-    memo.preds_valid = true
+    if (flow.term_mask & backend.ir.FLOW_HAS_NONENTRY_PARAMS) == 0 { return false }
+    if f.pool.is_empty() || f.edges.is_empty() { return false }
+    if flow.preds_off.len() != nb + 1 { return false }
+    flow.preds_off[nb].to_u64() <= flow.preds_data.len()
 }
 
 @inline(always)

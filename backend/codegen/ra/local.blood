@@ -13,6 +13,7 @@ priv struct RafInstSpan {
     op_start: u64,
     op_len: u64,
     clob: PRegSet,
+    wide_clob: PRegSet,
     cur_plus: u32,
 }
 
@@ -392,7 +393,8 @@ priv fn raf_assign_def_pass(
         let cls = f.vreg_class[vi]
         let regs = if cls == .Int { pools.int_regs.view_of() } else { pools.float_regs.view_of() }
         let blocked = if is_early {
-            busy.use_busy.union(busy.def_busy).union(busy.early_busy).union(span.clob)
+            let b = busy.use_busy.union(busy.def_busy).union(busy.early_busy).union(span.clob)
+            if !span.wide_clob.is_empty() && f.vreg_units[vi] > 1 { b.union(span.wide_clob) } else { b }
         } else {
             busy.def_busy.union(busy.early_busy)
         }
@@ -438,16 +440,23 @@ priv fn raf_assign_inst(
         for p in pools.int_regs.view_of() { clob.add(p) }
         for p in pools.float_regs.view_of() { clob.add(p) }
     }
+    let wide_clob = ra_call_wide_clobber(env, inst.flags)
     let span = RafInstSpan {
         op_start,
         op_len,
         clob,
+        wide_clob,
         cur_plus: (inst_idx + 1).to_u32(),
     }
     let busy = ra_busy_empty()
-    let has_free_early = ra_assign_fixed(f, env, span.op_start, span.op_len, span.clob, "ra_fast", mut allocs, mut busy)?
+    let has_free_early = ra_assign_fixed(f, env, span.op_start, span.op_len, span.clob, span.wide_clob, "ra_fast", mut allocs, mut busy)?
     raf_assign_reuse(f, pools, state, span, mut allocs, mut busy)?
-    let early_avoid = if has_free_early { span.clob.union(busy.def_busy) } else { PRegSet.empty() }
+    let early_avoid = if has_free_early {
+        let ea = span.clob.union(busy.def_busy)
+        if !span.wide_clob.is_empty() { ea.union(span.wide_clob) } else { ea }
+    } else {
+        PRegSet.empty()
+    }
     let first_pass: RafUsePass = if has_free_early { .RegOnly } else { .RegAndLastAny }
     let has_any = raf_assign_uses(f, pools, state, span, first_pass, early_avoid, mut allocs, mut busy)?
     if has_free_early {
@@ -562,6 +571,7 @@ priv fn raf_spill_dirty_class(
     f: RaFunc,
     regs: [PReg],
     dirty: PRegSet,
+    wide_clob: PRegSet,
     later_lim: u32,
     last_use: [u32],
     cache_vreg: [u32],
@@ -569,12 +579,14 @@ priv fn raf_spill_dirty_class(
     mut base_spill: u32,
     mut pmoves: Vec<ParMove>,
 ) -> bool {
+    let has_wide = !wide_clob.is_empty()
     for p in regs {
-        if dirty.has(p) {
+        let is_dirty = dirty.has(p)
+        if is_dirty || (has_wide && wide_clob.has(p)) {
             let u = cache_vreg[p.idx()]
             if u != NO_REG {
                 let ui = u.to_u64()
-                if !ra_loc_spilled(home[ui]) && last_use[ui] > later_lim {
+                if (is_dirty || f.vreg_units[ui] > 1) && !ra_loc_spilled(home[ui]) && last_use[ui] > later_lim {
                     let uu = ra_norm_units(f.vreg_units[ui])
                     let .Some(nb) = raf_ensure_slot(mut home, u, uu, base_spill) else { return false }
                     base_spill = nb
@@ -723,12 +735,13 @@ priv fn raf_emit_before(
         }
     }
     let dirty = written.union(span.clob)
-    if !dirty.is_empty() {
+    if !dirty.is_empty() || !span.wide_clob.is_empty() {
         let bs = meta.base_spill
         let ok_i = raf_spill_dirty_class(
             f,
             pools.int_regs.view_of(),
             dirty,
+            span.wide_clob,
             span.cur_plus,
             pre.last_use.view_of(),
             cache.cache_vreg.view_of(),
@@ -741,6 +754,7 @@ priv fn raf_emit_before(
             f,
             pools.float_regs.view_of(),
             dirty,
+            span.wide_clob,
             span.cur_plus,
             pre.last_use.view_of(),
             cache.cache_vreg.view_of(),
@@ -761,6 +775,19 @@ priv fn raf_emit_before(
     }
 }
 
+@inline(always)
+priv fn raf_kill_clob_class(regs: [PReg], vreg_units: [u8], clob: PRegSet, wide_clob: PRegSet, mut cache_vreg: Vec<u32>) {
+    let has_wide = !wide_clob.is_empty()
+    for p in regs {
+        if clob.has(p) {
+            cache_vreg[p.idx()] = NO_REG
+        } else if has_wide && wide_clob.has(p) {
+            let cv = cache_vreg[p.idx()]
+            if cv != NO_REG && vreg_units[cv.to_u64()] > 1 { cache_vreg[p.idx()] = NO_REG }
+        }
+    }
+}
+
 priv fn raf_update_cache(
     f: RaFunc,
     pools: RaPools,
@@ -771,11 +798,10 @@ priv fn raf_update_cache(
     for wi in 0..cache.cw_reg.len() {
         cache.cache_vreg[cache.cw_reg[wi].to_u64()] = cache.cw_vreg[wi]
     }
-    for p in pools.int_regs.view_of() {
-        if span.clob.has(p) { cache.cache_vreg[p.idx()] = NO_REG }
-    }
-    for p in pools.float_regs.view_of() {
-        if span.clob.has(p) { cache.cache_vreg[p.idx()] = NO_REG }
+    if !span.clob.is_empty() || !span.wide_clob.is_empty() {
+        let vreg_units = f.vreg_units.view_of()
+        raf_kill_clob_class(pools.int_regs.view_of(), vreg_units, span.clob, span.wide_clob, mut cache.cache_vreg)
+        raf_kill_clob_class(pools.float_regs.view_of(), vreg_units, span.clob, span.wide_clob, mut cache.cache_vreg)
     }
     for k in 0..span.op_len {
         let op = f.operands[span.op_start + k]

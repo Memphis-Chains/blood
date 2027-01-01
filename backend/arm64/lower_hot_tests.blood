@@ -792,7 +792,7 @@ priv fn a64_ht_emit_switch2(mode: SwTestMode) -> Option<EmittedFunc> {
         max_out_arg_bytes: 0, max_slot_align: 1,
         has_calls: false, has_in_stack_args: false, has_frame_addr: false,
         has_va_start: false, has_dyn_alloca: false, va_named_gp: 0, va_named_fp: 0,
-        has_returns_twice: false, has_vec128: false, opt_size: false,
+        has_returns_twice: false, opt_size: false,
         cc: .C, inner_clobbers: backend.codegen.PRegSet.empty(), has_debug_vars: false,
     }
     let res = backend.codegen.RaResult {
@@ -2315,7 +2315,7 @@ priv fn a64_ht_new_lf() -> LoweredFunc {
         max_out_arg_bytes: 0, max_slot_align: 1,
         has_calls: false, has_in_stack_args: false, has_frame_addr: false,
         has_va_start: false, has_dyn_alloca: false, va_named_gp: 0, va_named_fp: 0,
-        has_returns_twice: false, has_vec128: false, opt_size: false,
+        has_returns_twice: false, opt_size: false,
         cc: .C, inner_clobbers: backend.codegen.PRegSet.empty(), has_debug_vars: false,
     }
 }
@@ -10176,7 +10176,6 @@ priv fn a64_t_empty_lower_state(spec: backend.codegen.TargetSpec) -> A64LowerSta
         has_va_start: false,
         has_dyn_alloca: false,
         has_returns_twice: false,
-        has_vec128: false,
         has_idx_ptradd: true,
     }
 }
@@ -10975,4 +10974,66 @@ test "arm64 lower folds sign-bit mask and widened-arm zero-clamp selects to bic/
     assert a64_t_words_has(w_lt.view_of(), 0xFFFF_FFE0, 0x8A80_FC20)
     let .Some(w_ult) = a64_t_img_words(img, "ult_xy") else { assert false; return }
     assert a64_t_words_has(w_ult.view_of(), 0xFFFF_FFE0, 0x0AA0_7C20)
+}
+
+test "arm64 lower select clamp-zero skips non-ext wide arm with large const payload" {
+    // Regression: when cty < ty and the non-zero arm is an IConst (not SExt/ZExt),
+    // inst.a holds the constant's low 32 bits rather than a Val ID. Reading
+    // f.ty_of(Val { id: ni.a }) before checking ni.op trapped on index 1025.
+    let m = backend.ir.Module.new("ht_sel_clamp_zero_wide_const")
+    let s32_64 = m.add_sig(backend.ir.Sig.simple(.C, [.I32], [.I64]))
+    let s8_64 = m.add_sig(backend.ir.Sig.simple(.C, [.I8], [.I64]))
+    let s16_32 = m.add_sig(backend.ir.Sig.simple(.C, [.I16], [.I32]))
+
+    let f0 = m.declare_func("i32_to_i64_k1025", s32_64, .External, 0)
+    let b0f = backend.ir.Func.new("i32_to_i64_k1025", s32_64)
+    let b0 = b0f.add_block()
+    let x0 = b0f.add_param(b0, .I32)
+    let z0_32 = b0f.iconst(b0, .I32, 0)
+    let c0 = b0f.icmp(b0, .Slt, x0, z0_32)
+    let k0 = b0f.iconst(b0, .I64, 1025)
+    let z0_64 = b0f.iconst(b0, .I64, 0)
+    let r0 = b0f.select(b0, c0, k0, z0_64)
+    let _ = b0f.ret1(b0, r0)
+    m.define_func(f0, move b0f)
+
+    let f1 = m.declare_func("i8_to_i64_kbig", s8_64, .External, 0)
+    let b1f = backend.ir.Func.new("i8_to_i64_kbig", s8_64)
+    let b1 = b1f.add_block()
+    let x1 = b1f.add_param(b1, .I8)
+    let z1_8 = b1f.iconst(b1, .I8, 0)
+    let c1 = b1f.icmp(b1, .Sge, x1, z1_8)
+    let k1 = b1f.iconst(b1, .I64, 0x7FFF_1234)
+    let z1_64 = b1f.iconst(b1, .I64, 0)
+    let r1 = b1f.select(b1, c1, z1_64, k1)
+    let _ = b1f.ret1(b1, r1)
+    m.define_func(f1, move b1f)
+
+    let f2 = m.declare_func("i16_to_i32_k1025", s16_32, .External, 0)
+    let b2f = backend.ir.Func.new("i16_to_i32_k1025", s16_32)
+    let b2 = b2f.add_block()
+    let x2 = b2f.add_param(b2, .I16)
+    let z2_16 = b2f.iconst(b2, .I16, 0)
+    let c2 = b2f.icmp(b2, .Sgt, x2, z2_16)
+    let k2 = b2f.iconst(b2, .I32, 1025)
+    let z2_32 = b2f.iconst(b2, .I32, 0)
+    let r2 = b2f.select(b2, c2, k2, z2_32)
+    let _ = b2f.ret1(b2, r2)
+    m.define_func(f2, move b2f)
+
+    let spec = a64_t_spec(.LinuxGnu, .Ion, true)
+    let .Ok(pair) = try compile_module(m, spec) else {
+        assert false
+        return
+    }
+    let (img, _) = pair
+    let n_fns: u64 = 3
+    for si in 0..n_fns {
+        assert img.symbols[si].size > 0
+        assert !a64_t_has_word(img, si, 0xFFE0_FC00, 0x0AA0_7C00)
+        assert !a64_t_has_word(img, si, 0xFFE0_FC00, 0x0A80_7C00)
+        assert !a64_t_has_word(img, si, 0xFFE0_FC00, 0x8AA0_FC00)
+        assert !a64_t_has_word(img, si, 0xFFE0_FC00, 0x8A80_FC00)
+    }
+    assert a64_t_compile_all(m, 3)
 }

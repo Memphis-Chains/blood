@@ -1513,7 +1513,7 @@ b2() [cold]:
     let ac = AnalysisCache.new()
     let ps = PassScratch.new()
     let pre = run_cfg_simplify_cached(mut esc_raw, .PreSroa, mut ac, mut ps.cs)
-    assert !pre.changed && !ps.cs.clean_full
+    assert !pre.changed && !ac.cs_cache.clean_full
     assert tm_count_op(esc_raw, .Call) == 2
     let full = run_cfg_simplify_cached(mut esc_raw, .Full, mut ac, mut ps.cs)
     assert full.changed
@@ -1599,8 +1599,8 @@ b1(v3: i64):
     assert run_dce(m, mut fx)
     acx.restamp_flow(fx)
     acx.restore_flow(.Flow)
-    cs_restamp_same_topo(mut psx.cs, fx, false)
-    assert !psx.cs.sc.cands.thread_valid && psx.cs.sc.cands.fold_all
+    cs_restamp_same_topo(mut acx.cs_cache, fx, false)
+    assert !acx.cs_cache.cands.thread_valid && acx.cs_cache.cands.fold_all
     let rx = run_cfg_simplify_cached(mut fx, .Full, mut acx, mut psx.cs)
     assert rx.changed
     backend.ir.verify_func(m, fx)?
@@ -1618,7 +1618,7 @@ b1(v3: i64):
     assert run_dce(m, mut fu)
     acu.restamp_flow(fu)
     acu.restore_flow(.Flow)
-    cs_restamp_same_topo(mut psu.cs, fu, false)
+    cs_restamp_same_topo(mut acu.cs_cache, fu, false)
     let ru = run_cfg_simplify_cached(mut fu, .Full, mut acu, mut psu.cs)
     assert ru.changed
     backend.ir.verify_func(m, fu)?

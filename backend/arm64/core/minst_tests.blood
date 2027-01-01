@@ -34,7 +34,6 @@ priv fn a64_mv_wrap(move ra: backend.codegen.RaFunc, move minsts: Vec<MInst>) ->
         va_named_gp: 0,
         va_named_fp: 0,
         has_returns_twice: false,
-        has_vec128: false,
         opt_size: false,
         cc: .C,
         inner_clobbers: backend.codegen.PRegSet.empty(),
@@ -618,7 +617,8 @@ test "arm64 minst: verify_lowered_operands checks vec128, custom-CC, TLS, and te
     let sym = backend.obj.SymId { id: 1 }
     let full_vec: u8 = backend.codegen.RA_INST_CALL | backend.codegen.RA_INST_CALL_FULL_VEC
 
-    // has_vec128 requires all-FPR clobbers on AAPCS64 Call, while custom-CC FULL_VEC allows Cold/Internal.
+    // AAPCS64 Call only needs caller-saved clobbers (RegEnv.low64_preserved
+    // guards upper 64 bits of V8..V15), while custom-CC FULL_VEC allows Cold/Internal.
     let ra1 = backend.codegen.RaFunc.new()
     let m1: Vec<MInst> = []
     let aapcs_id = ra1.intern_clobber(aapcs_call_clobbers())
@@ -630,7 +630,8 @@ test "arm64 minst: verify_lowered_operands checks vec128, custom-CC, TLS, and te
     let x0_id = ra1.intern_clobber(x0_only)
     a64_mv_push(mut ra1, mut m1, .Call { sym, noreturn: false }, [], backend.codegen.RA_INST_CALL, aapcs_id)
     let lf1 = a64_mv_wrap(move ra1, move m1)
-    lf1.has_vec128 = true
+    assert a64_mv_verify_zero_alloc(lf1)
+    lf1.ra.insts[0].clobber = x0_id
     assert a64_mv_is_verify_internal(lf1)
     lf1.ra.insts[0].clobber = all_fpr_id
     assert a64_mv_verify_zero_alloc(lf1)

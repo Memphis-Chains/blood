@@ -1242,6 +1242,7 @@ test "thinlto orphan pruning drops reverse-ordered alwaysinline chain and keeps 
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 0,
+        level: .O2,
         funcs: move funcs,
         globals: [],
         ext_calls: [],
@@ -1254,6 +1255,7 @@ test "thinlto orphan pruning drops reverse-ordered alwaysinline chain and keeps 
     let s1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 0,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [
@@ -1329,6 +1331,7 @@ test "thinlto orphan pruning drops imports reachable only through rejected shell
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 0,
+        level: .O2,
         funcs: move funcs,
         globals: [],
         ext_calls: [],
@@ -1341,6 +1344,7 @@ test "thinlto orphan pruning drops imports reachable only through rejected shell
     let s1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 0,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [
@@ -1586,6 +1590,7 @@ test "thinlto wave1 prioritizes depth-2 hot helper over depth-1 normal helper an
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 60,
+        level: .O2,
         funcs: move funcs,
         globals: [],
         ext_calls: [],
@@ -1598,6 +1603,7 @@ test "thinlto wave1 prioritizes depth-2 hot helper over depth-1 normal helper an
     let s1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 100,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [
@@ -1997,6 +2003,7 @@ test "thinlto_summarize discounts cold and noreturn non-entry blocks and keeps r
     let sum1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 10,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [ThinCallCount { name: "f_trap", sites: 1, heat: .Normal, from_warm_fn: true, from_exec_ae: false, real_pgo_heat: .Cold }],
@@ -2195,6 +2202,7 @@ test "thinlto imports alwaysinline transitively past max_depth and respects sole
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 1000,
+        level: .O2,
         funcs: [move d1, move d2_ai, move d3_ai, move d4_ai, move d2_plain, move sole_hint, move sole_addr],
         globals: [],
         ext_calls: [],
@@ -2207,6 +2215,7 @@ test "thinlto imports alwaysinline transitively past max_depth and respects sole
     let s1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 100,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [
@@ -3259,6 +3268,7 @@ test "thinlto real-PGO import limits, loop home floor, and HotAcyclic orphan gat
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 800,
+        level: .O2,
         funcs: [move shell, move loop_big, move h_real, move k70, move h_np, move h_hot, move k_bad],
         globals: [],
         ext_calls: [],
@@ -3271,6 +3281,7 @@ test "thinlto real-PGO import limits, loop home floor, and HotAcyclic orphan gat
     let s1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 200,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [
@@ -3288,6 +3299,7 @@ test "thinlto real-PGO import limits, loop home floor, and HotAcyclic orphan gat
     let s2 = ThinShardSummary {
         shard_idx: 2,
         emitted_insts: 200,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [
@@ -3407,6 +3419,7 @@ test "thinlto real-PGO mixed-provenance callers do not upgrade real-PGO heat" {
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 2200,
+        level: .O2,
         funcs: [move d_ok, move d_big, move d_both, move d_both_only, move d_rvhot],
         globals: [],
         ext_calls: [],
@@ -3555,6 +3568,7 @@ test "thinlto real-PGO transitive expansion requires real-PGO caller and edge" {
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 3000,
+        level: .O2,
         funcs: [
             move b_synth, move c_synth,
             move b_both, move c_both,
@@ -3575,6 +3589,7 @@ test "thinlto real-PGO transitive expansion requires real-PGO caller and edge" {
     let s1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 200,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [
@@ -3742,6 +3757,7 @@ test "thinlto real-PGO HotHomeLoop requires same-site loop witness" {
     let s1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 200,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [
@@ -3809,6 +3825,7 @@ test "thinlto real-PGO HotHomeLoop requires same-site loop witness" {
     let ds0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 2500,
+        level: .O2,
         funcs: [move d1, move d2_weak, move d3_700, move d2_strong, move d3_1100, move d2_acyc, move d3_450],
         globals: [],
         ext_calls: [],
@@ -3821,6 +3838,7 @@ test "thinlto real-PGO HotHomeLoop requires same-site loop witness" {
     let ds1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 200,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [
@@ -3991,6 +4009,7 @@ test "thinlto real-PGO heat upgrades stay isolated from ordinary heat after wrap
     let s1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 200,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: [
@@ -4008,6 +4027,7 @@ test "thinlto real-PGO heat upgrades stay isolated from ordinary heat after wrap
     let s2 = ThinShardSummary {
         shard_idx: 2,
         emitted_insts: 20,
+        level: .O2,
         funcs: [move w_ab, move w_ba],
         globals: [],
         ext_calls: [],
@@ -4050,6 +4070,7 @@ priv fn tl_t_caller_shard(shard_idx: u32, move ext_calls: Vec<ThinCallCount>) ->
     ThinShardSummary {
         shard_idx,
         emitted_insts: 200,
+        level: .O2,
         funcs: [],
         globals: [],
         ext_calls: move ext_calls,
@@ -4087,6 +4108,7 @@ test "thinlto real-PGO hot budget pool, depth 5, and same-def tie-break" {
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 60_000,
+        level: .O2,
         funcs: [
             tl_t_sized_fn("hot_big", 0, 150, 0, []),
             tl_t_sized_fn("hot_np", 1, 20, 0, []),
@@ -4664,6 +4686,7 @@ test "thinlto tl_sort_cands matches tie-breaking across small and large threshol
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 0,
+        level: .O2,
         funcs: [tl_t_sum_fn("a", 0, []), tl_t_sum_fn("b", 1, [])],
         globals: [],
         ext_calls: [],
@@ -4676,6 +4699,7 @@ test "thinlto tl_sort_cands matches tie-breaking across small and large threshol
     let s1 = ThinShardSummary {
         shard_idx: 1,
         emitted_insts: 0,
+        level: .O2,
         funcs: [tl_t_sum_fn("a", 0, [])],
         globals: [],
         ext_calls: [],
@@ -4751,6 +4775,7 @@ test "thinlto ranks real-PGO-hot ahead of static-hot after AlwaysInline under ti
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 500,
+        level: .O2,
         funcs: [
             tl_t_sized_fn("a_static_hot", 0, 16, 0, []),
             tl_t_sized_fn("b_static_hint", 1, 16, backend.ir.FATTR_INLINE_HINT, []),
@@ -4890,6 +4915,7 @@ test "thinlto real-PGO propagates through tiny wrappers and warm inlinehint arms
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 4000,
+        level: .O2,
         funcs: [
             tl_t_sized_fn("w_unprof", 0, 4, 0, [
                 ThinCallEdge { name: "c_unprof", heat: .Normal, real_pgo_heat: .Cold, real_pgo_loop_heat: .Cold, home: .External, vpr: .Normal },
@@ -5303,6 +5329,19 @@ test "thinlto rejects duplicate external global, summary count mismatch, and swa
         .Err(e) => e.pass == "thinlto" && e.msg == "summary shard_idx does not match module index",
     }
     assert swap_ok
+
+    // Summary level mismatch fails loudly with a typed Error.
+    let bad_lvl: Vec<ThinShardSummary> = [
+        thinlto_summarize(mods[0], 0, .O2),
+        thinlto_summarize(mods[1], 1, .Os),
+    ]
+    assert bad_lvl[0].level == .O2 && bad_lvl[1].level == .Os
+    let lvl_res = try thinlto_apply_with_summaries(mut mods, bad_lvl.view_of(), policy)
+    let lvl_ok = match lvl_res {
+        .Ok(_) => false,
+        .Err(e) => e.pass == "thinlto" && e.msg == "summary level does not match policy level",
+    }
+    assert lvl_ok
 }
 
 test "thinlto rejects imports referencing a sectioned local global or local TLS symbol" {
@@ -5379,6 +5418,7 @@ test "thinlto deep size rejection does not block shallower deferred path" {
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 500,
+        level: .O2,
         funcs: [
             tl_t_sized_fn("w1", 0, 24, 0, [
                 ThinCallEdge { name: "w2", heat: .Hot, real_pgo_heat: .Cold, real_pgo_loop_heat: .Cold, home: .External, vpr: .Normal },
@@ -5478,6 +5518,7 @@ test "thinlto cold and ineligible rejections preserve real-PGO-hot cold override
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 500,
+        level: .O2,
         funcs: [
             tl_t_sized_fn("cold_plain", 0, 4, backend.ir.FATTR_COLD, []),
             tl_t_sized_fn("cold_pgo_hot", 1, 20, cold_rp, []),
@@ -6565,6 +6606,7 @@ test "thinlto -Oz imports GD-TLS callee via later AlwaysInline edge after Plain 
     let s0 = ThinShardSummary {
         shard_idx: 0,
         emitted_insts: 200,
+        level: .Oz,
         funcs: [move gd_tls, move wrapper],
         globals: [],
         ext_calls: [],

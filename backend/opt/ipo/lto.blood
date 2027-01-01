@@ -1871,6 +1871,8 @@ pub fn run_global_dce(mut m: backend.ir.Module, whole_program: bool) -> (u64, u6
         if !live_f[i] && (m.funcs[i].body is .Some(_)) {
             m.funcs[i].body = .None
             m.funcs[i].linkage = .AvailableExternally
+            m.funcs[i].section = .None
+            m.funcs[i].comdat = .None
             dead_f += 1
         }
     }
@@ -1880,6 +1882,8 @@ pub fn run_global_dce(mut m: backend.ir.Module, whole_program: bool) -> (u64, u6
             m.globals[gi].init = .Extern
             m.globals[gi].relocs.clear()
             m.globals[gi].linkage = .AvailableExternally
+            m.globals[gi].section = .None
+            m.globals[gi].comdat = .None
             dead_g += 1
         }
     }

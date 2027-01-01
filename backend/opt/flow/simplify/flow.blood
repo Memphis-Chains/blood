@@ -1,6 +1,6 @@
 namespace backend.opt
 
-// Cached CFG summary metadata (`SimplifyFlow`), reusable scratch-vector
+// Per-run CFG summary working copy (`SimplifyFlow`), reusable scratch-vector
 // helpers, and single-block use-site summaries for CFG simplification.
 
 priv const CS_UB_MULTI: u32 = USE_BLK_MULTI
@@ -176,66 +176,13 @@ priv fn cs_has_nonentry_params(f: backend.ir.Func, flow: backend.ir.FlowGraph) -
 
 priv const CS_MAX_CAND_LIST: u64 = 4096
 
-// Cached candidate block-ID lists kept in a cohesive sub-struct so callers can
-// borrow `mut sc.cands` disjointly from other `SimplifyScratch` buffers.
-priv struct CsCands {
-    thread: Vec<u32>,
-    thread_valid: bool,
-    thread_unsorted: bool,
-    range: Vec<u32>,
-    range_valid: bool,
-    ret: Vec<u32>,
-    ret_valid: bool,
-    fold_dirty: Vec<u32>,
-    fold_nonlocal: Vec<u32>,
-    fold_all: bool,
-    fold_nonlocal_ok: bool,
-    fold_need_nonlocal: bool,
-}
-
-priv fn CsCands.new() -> CsCands {
-    CsCands {
-        thread: [],
-        thread_valid: false,
-        thread_unsorted: false,
-        range: [],
-        range_valid: false,
-        ret: [],
-        ret_valid: false,
-        fold_dirty: [],
-        fold_nonlocal: [],
-        fold_all: true,
-        fold_nonlocal_ok: false,
-        fold_need_nonlocal: false,
-    }
-}
-
-@inline(always)
-priv fn cs_reset_loop_cands(mut cands: CsCands) {
-    cands.thread_valid = false
-    cands.thread_unsorted = false
-    cands.fold_all = true
-    cands.fold_nonlocal_ok = false
-    cands.fold_need_nonlocal = false
-    cands.fold_dirty.clear()
-}
-
-@inline(always)
-priv fn cs_cands_invalidate_derived(mut cands: CsCands) {
-    cands.range_valid = false
-    cands.ret_valid = false
-}
-
+// `CsCands`, `CsUseBlk`, `CsBodyBlks`, and `CsParamBlks` (plus their
+// constructors and basic invalidators) live in `opt/analysis/cache.blood` so
+// `AnalysisCache` owns persistent `SimplifyCache` state with no folder cycle.
 @inline(always)
 priv fn cs_cands_invalidate_topo(mut cands: CsCands) {
     cands.thread_unsorted = true
     cs_cands_invalidate_derived(mut cands)
-}
-
-@inline(always)
-priv fn cs_cands_invalidate(mut cands: CsCands) {
-    cs_cands_invalidate_derived(mut cands)
-    cs_reset_loop_cands(mut cands)
 }
 
 @inline(always)
@@ -466,53 +413,6 @@ priv fn cs_sort_dedup_rpo(mut list: Vec<u32>, flow: backend.ir.FlowGraph, nb: u6
     true
 }
 
-// Single-block use-site cache (`blk[val] = block_id | ir.NONE | CS_UB_MULTI`)
-// and its function-state validity stamp.
-priv struct CsUseBlk {
-    blk: Vec<u32>,
-    scratch: Vec<backend.ir.Val>,
-    valid: bool,
-    approx: bool,
-    approx_hit: bool,
-    epoch: u64,
-    cfg_epoch: u64,
-    ni: u64,
-    nv: u64,
-    nb: u64,
-    ne: u64,
-}
-
-priv fn CsUseBlk.new() -> CsUseBlk {
-    CsUseBlk {
-        blk: [],
-        scratch: [],
-        valid: false,
-        approx: false,
-        approx_hit: false,
-        epoch: 0,
-        cfg_epoch: 0,
-        ni: 0,
-        nv: 0,
-        nb: 0,
-        ne: 0,
-    }
-}
-
-// Invalidates the cached use-block table while preserving any in-run
-// `approx_hit` so `cs_finish_run` still reports unconverged when an earlier
-// sub-pass skipped a rewrite due to conservative over-approximation.
-@inline(always)
-priv fn cs_ub_invalidate(mut ub: CsUseBlk) {
-    ub.valid = false
-    ub.approx = false
-}
-
-@inline(always)
-priv fn cs_ub_clear(mut ub: CsUseBlk) {
-    cs_ub_invalidate(mut ub)
-    ub.approx_hit = false
-}
-
 @inline(always)
 priv fn cs_ub_begin_run(mut ub: CsUseBlk, had_alias: bool) {
     if had_alias { cs_ub_invalidate(mut ub) }
@@ -550,26 +450,6 @@ priv fn cs_ub_take_approx(mut ub: CsUseBlk) -> (bool, bool) {
 priv fn cs_ub_restamp_epoch(mut ub: CsUseBlk, f: backend.ir.Func) {
     ub.epoch = f.epoch
     ub.cfg_epoch = f.cfg_epoch
-}
-
-// Cached reachable block IDs holding `TrapIf` or `Assume`, plus the
-// absence and instruction-count/epoch stamp used to skip full-body scans.
-priv struct CsBodyBlks {
-    blks: Vec<u32>,
-    valid: bool,
-    absent: bool,
-    ni: u64,
-    epoch: u64,
-}
-
-priv fn CsBodyBlks.new() -> CsBodyBlks {
-    CsBodyBlks { blks: [], valid: false, absent: false, ni: 0, epoch: 0 }
-}
-
-@inline(always)
-priv fn cs_body_invalidate(mut body: CsBodyBlks) {
-    body.valid = false
-    body.absent = false
 }
 
 @inline(always)
@@ -623,23 +503,6 @@ priv fn cs_remap_body_blk(mut body: CsBodyBlks, from_id: u32, to_id: u32) {
             body.blks[from_pos] = to_id
         }
     }
-}
-
-// Cached superset of reachable non-entry block IDs with params.
-priv struct CsParamBlks {
-    blks: Vec<u32>,
-    valid: bool,
-    unsorted: bool,
-}
-
-priv fn CsParamBlks.new() -> CsParamBlks {
-    CsParamBlks { blks: [], valid: false, unsorted: false }
-}
-
-@inline(always)
-priv fn cs_params_invalidate(mut params: CsParamBlks) {
-    params.valid = false
-    params.unsorted = false
 }
 
 @inline(always)
@@ -794,10 +657,10 @@ priv struct SimplifyScratch {
 
 priv fn SimplifyScratch.new() -> SimplifyScratch {
     SimplifyScratch {
-        ub: CsUseBlk.new(),
-        body: CsBodyBlks.new(),
-        params: CsParamBlks.new(),
-        cands: CsCands.new(),
+        ub: cs_ub_new(),
+        body: cs_body_new(),
+        params: cs_params_new(),
+        cands: cs_cands_new(),
         touched: CsTouched.new(),
         thread: CsThreadScratch.new(),
         tail: CsTailScratch.new(),
@@ -808,67 +671,31 @@ priv fn SimplifyScratch.new() -> SimplifyScratch {
     }
 }
 
-// Cached `cfg_simplify` topology/cleanliness stamps and reusable scratch.
+// Per-run working copy of `cfg_simplify` topology/cleanliness stamps and
+// reusable scratch. `AnalysisCache.cs_cache` owns the persistent `SimplifyCache`;
+// `cs_checkout` copies its scalar metadata into `cache` and swaps its cached
+// sets directly into `sc` for one run; `cs_checkin` reverses that and
+// invalidates `SimplifyFlow` (`cache`'s own set fields remain unused/empty).
 // Helpers are free `priv fn cs_*` so they remain visible across sibling files
-// in `opt` (Blood 0.0.25 keeps `priv fn Type.method` file-private); callers
-// outside `opt/flow/simplify/` mutate and query validity only via `cs_*`.
+// in `opt` (`priv fn Type.method` is file-private); callers outside
+// `opt/flow/simplify/` mutate and query validity only via `cs_*`.
 priv struct SimplifyFlow {
     priv sc: SimplifyScratch,
-    priv cs_gen: u64,
-    priv cs_token: u64,
-    priv meta_valid: bool,
-    priv meta_stamp: FlowStamp,
-    priv meta_nv: u64,
-    priv dead_preds: bool,
-    priv merge_clean: bool,
-    priv clean_valid: bool,
-    priv clean_full: bool,
-    priv eo_clean: bool,
-    priv clean_epoch: u64,
-    priv clean_nv: u64,
-    priv clean_ni: u64,
+    priv cache: SimplifyCache,
 }
 
 priv fn simplify_flow_new() -> SimplifyFlow {
     SimplifyFlow {
         sc: SimplifyScratch.new(),
-        cs_gen: 0,
-        cs_token: 0,
-        meta_valid: false,
-        meta_stamp: flow_stamp_empty(),
-        meta_nv: 0,
-        dead_preds: false,
-        merge_clean: false,
-        clean_valid: false,
-        clean_full: false,
-        eo_clean: false,
-        clean_epoch: 0,
-        clean_nv: 0,
-        clean_ni: 0,
+        cache: simplify_cache_new(),
     }
 }
 
 @inline(always)
-priv fn cs_clear_clean(mut cs: SimplifyFlow) {
-    cs.clean_valid = false
-    cs.clean_full = false
-}
-
-@inline(always)
-priv fn cs_reset_topo_state(mut cs: SimplifyFlow) {
-    cs.dead_preds = false
-    cs.merge_clean = false
-    cs_clear_clean(mut cs)
-    cs.eo_clean = false
-}
-
 priv fn cs_invalidate(mut cs: SimplifyFlow) {
-    cs.meta_valid = false
-    cs_reset_topo_state(mut cs)
-    cs_body_invalidate(mut cs.sc.body)
-    cs_params_invalidate(mut cs.sc.params)
-    cs_cands_invalidate(mut cs.sc.cands)
-    cs_ub_clear(mut cs.sc.ub)
+    cs.cache.meta_valid = false
+    cs_cache_reset_topo(mut cs.cache)
+    cs_sets_invalidate(mut cs.sc.body, mut cs.sc.params, mut cs.sc.cands, mut cs.sc.ub)
 }
 
 // Marks cached CFG topology and topology-derived flags stale after an internal
@@ -882,10 +709,10 @@ priv fn cs_invalidate(mut cs: SimplifyFlow) {
 priv fn cs_mark_flow_dirty_keep_ub(mut ac: AnalysisCache, mut cs: SimplifyFlow) {
     ac.invalidate_flow()
     ac.invalidate_ai_base()
-    cs.meta_valid = false
+    cs.cache.meta_valid = false
     // Any CFG edit may detach blocks, so a retained use-block table is at best a superset.
     if cs.sc.ub.valid { cs_ub_mark_approx(mut cs.sc.ub) }
-    cs_reset_topo_state(mut cs)
+    cs_cache_reset_topo(mut cs.cache)
     // `params.blks` remains a valid superset of reachable non-entry param blocks;
     // only callers that add block params call `cs_params_invalidate`.
     cs_params_mark_unsorted(mut cs.sc.params)
@@ -905,15 +732,15 @@ priv fn cs_mark_ub_dirty(mut ub: CsUseBlk, mut ub_dirty: bool) {
 
 @inline(always)
 priv fn cs_note_merge_clean(mut cs: SimplifyFlow) {
-    cs.merge_clean = true
+    cs.cache.merge_clean = true
 }
 
 @inline(always)
 priv fn cs_note_merge_kept_flow(mut cs: SimplifyFlow, f: backend.ir.Func) {
-    cs.dead_preds = true
-    cs.merge_clean = true
-    cs_clear_clean(mut cs)
-    cs.eo_clean = false
+    cs.cache.dead_preds = true
+    cs.cache.merge_clean = true
+    cs_cache_clear_clean(mut cs.cache)
+    cs.cache.eo_clean = false
     cs_cands_invalidate_derived(mut cs.sc.cands)
     cs_stamp_meta(mut cs, f)
 }
@@ -921,48 +748,43 @@ priv fn cs_note_merge_kept_flow(mut cs: SimplifyFlow, f: backend.ir.Func) {
 @inline(always)
 priv fn cs_note_no_nonentry_params(mut ac: AnalysisCache, mut cs: SimplifyFlow, f: backend.ir.Func) {
     ac.clear_flow_terms(backend.ir.FLOW_HAS_NONENTRY_PARAMS)
-    cs.meta_nv = f.val_ty.len()
-}
-
-@inline(always)
-priv fn cs_meta_stamp_matches(cs: SimplifyFlow, f: backend.ir.Func) -> bool {
-    cs.meta_valid && flow_stamp_matches(cs.meta_stamp, f)
+    cs.cache.meta_nv = f.val_ty.len()
 }
 
 priv fn cs_stamp_meta(mut cs: SimplifyFlow, f: backend.ir.Func) {
-    cs.meta_valid = true
-    cs.meta_stamp = flow_stamp_of(f)
-    cs.meta_nv = f.val_ty.len()
+    cs.cache.meta_valid = true
+    cs.cache.meta_stamp = flow_stamp_of(f)
+    cs.cache.meta_nv = f.val_ty.len()
 }
 
-// Restamps cached `SimplifyFlow` topology metadata after a pass bumped
+// Restamps cached `SimplifyCache` topology metadata after a pass bumped
 // `cfg_epoch` without changing reachable CFG topology, terminator opcodes,
 // edge IDs, edge targets, `entry`, `emit_order`, or moving `TrapIf`/`Assume`
 // between blocks (e.g. Dce, StripAssume, Sroa, IvSimplify, Lsr).
 // When `added_params && f.blocks.len() > 1`, the caller must also set
 // `ir.FLOW_HAS_NONENTRY_PARAMS` on `ac.flow.term_mask`.
-priv fn cs_restamp_same_topo(mut cs: SimplifyFlow, f: backend.ir.Func, added_params: bool) {
-    cs.meta_stamp.cfg_epoch = f.cfg_epoch
-    cs_clear_clean(mut cs)
-    cs_ub_clear(mut cs.sc.ub)
+priv fn cs_restamp_same_topo(mut cc: SimplifyCache, f: backend.ir.Func, added_params: bool) {
+    cc.meta_stamp.cfg_epoch = f.cfg_epoch
+    cs_cache_clear_clean(mut cc)
+    cs_ub_clear(mut cc.ub)
     // External body-changing passes (such as DCE) can make previously excluded
     // blocks threadable or expose foldable branches; range_valid is pure topology.
-    cs_reset_loop_cands(mut cs.sc.cands)
-    if (cs.sc.body.absent || cs.sc.body.valid) && (f.insts.len() < cs.sc.body.ni || cs_has_new_body_op(f, cs.sc.body.ni)) {
-        cs_body_invalidate(mut cs.sc.body)
+    cs_reset_loop_cands(mut cc.cands)
+    if (cc.body.absent || cc.body.valid) && (f.insts.len() < cc.body.ni || cs_has_new_body_op(f, cc.body.ni)) {
+        cs_body_invalidate(mut cc.body)
     }
     if added_params {
-        cs.meta_nv = f.val_ty.len()
-        cs_params_invalidate(mut cs.sc.params)
+        cc.meta_nv = f.val_ty.len()
+        cs_params_invalidate(mut cc.params)
     }
 }
 
-// Restamps `cs` for a same-topology pass when `entry` is unchanged and no
+// Restamps `cc` for a same-topology pass when `entry` is unchanged and no
 // uncompacted dead predecessor entries remain.
 @inline(always)
-priv fn cs_restamp_if_same_topo(mut cs: SimplifyFlow, f: backend.ir.Func, added_params: bool) -> bool {
-    if cs.meta_stamp.entry != f.entry.id || cs.dead_preds { return false }
-    cs_restamp_same_topo(mut cs, f, added_params)
+priv fn cs_restamp_if_same_topo(mut cc: SimplifyCache, f: backend.ir.Func, added_params: bool) -> bool {
+    if cc.meta_stamp.entry != f.entry.id || cc.dead_preds { return false }
+    cs_restamp_same_topo(mut cc, f, added_params)
     true
 }
 
@@ -999,10 +821,10 @@ priv fn cs_ensure_graph(mut ac: AnalysisCache, mut cs: SimplifyFlow, f: backend.
         if !keep_ub {
             cs_mark_ub_dirty(mut cs.sc.ub, mut dirty.ub)
         }
-        cs_reset_topo_state(mut cs)
+        cs_cache_reset_topo(mut cs.cache)
         cs_params_mark_unsorted(mut cs.sc.params)
         cs_cands_invalidate_topo(mut cs.sc.cands)
-    } else if !cs_meta_stamp_matches(cs, f) || ((ac.flow.term_mask & backend.ir.FLOW_HAS_NONENTRY_PARAMS) == 0 && cs.meta_nv != f.val_ty.len()) {
+    } else if !cs_cache_meta_matches(cs.cache, f) || ((ac.flow.term_mask & backend.ir.FLOW_HAS_NONENTRY_PARAMS) == 0 && cs.cache.meta_nv != f.val_ty.len()) {
         if (ac.flow.term_mask & backend.ir.FLOW_HAS_NONENTRY_PARAMS) == 0 && cs_has_nonentry_params(f, ac.flow) {
             ac.add_flow_terms(backend.ir.FLOW_HAS_NONENTRY_PARAMS)
         }

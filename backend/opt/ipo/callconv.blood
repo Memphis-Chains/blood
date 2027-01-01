@@ -498,6 +498,39 @@ priv fn cc_select_enabled(level: Level) -> bool {
     cc_custom_enabled(level, .Module)
 }
 
+/// Return true when a scanned local function is neither address-taken nor
+/// involved in a `musttail` call, so per-module CC selection may rewrite it.
+@inline(always)
+priv fn cc_local_promotable(scan: CcScan, fi: u64) -> bool {
+    !scan.addr_taken[fi] && !scan.has_musttail[fi]
+}
+
+/// Resolve `scan.local_no_vpr` to the greatest fixpoint of local
+/// `CallConv.Internal` candidates at `level`, keeping `pinned` nodes closed.
+/// Callers must already exclude `attr_cold` and non-local/ineligible defs from
+/// `scan.local_no_vpr`. Shared by `run_callconv_select` and ThinLTO summaries.
+priv fn cc_resolve_local_no_vpr(mut scan: CcScan, level: Level, pinned: [bool]) {
+    let nf = scan.local_no_vpr.len()
+    let enabled = cc_select_enabled(level)
+    for fi in 0..nf {
+        if !scan.local_no_vpr[fi] { continue }
+        if !enabled || !cc_local_promotable(scan, fi) || cc_only_cold_calls(scan, fi) {
+            scan.local_no_vpr[fi] = false
+        }
+    }
+    if enabled {
+        let cand = std.mem.replace(mut scan.local_no_vpr, [])
+        callconv_propagate_no_vpr(
+            mut cand,
+            scan.edge_start.view_of(),
+            scan.edge_len.view_of(),
+            scan.edges.view_of(),
+            pinned,
+        )
+        scan.local_no_vpr = move cand
+    }
+}
+
 /// Select `CallConv.Cold` and `CallConv.Internal` for eligible local functions
 /// at `O2`/`O3`. Leaves `O0`, `O1`, `Os`, `Oz`, and non-local definitions
 /// untouched (cross-shard hidden promotion is owned by ThinLTO).
@@ -538,29 +571,24 @@ priv fn run_callconv_select(mut m: backend.ir.Module, level: Level) -> bool {
 
     let base_ok: Vec<bool> = Vec.with_capacity<bool>(nf)
     let is_cold: Vec<bool> = Vec.with_capacity<bool>(nf)
-    let vpr_ok: Vec<bool> = Vec.with_capacity<bool>(nf)
     for fi in 0..nf {
         // `decl_ok` is restricted to local definitions so per-shard IPO never
         // promotes a hidden def that another shard takes the address of or
         // musttail-calls (or that ThinLTO intentionally vetoed).
-        let bok = decl_ok[fi] && !scan.addr_taken[fi] && !scan.has_musttail[fi]
+        let bok = decl_ok[fi] && cc_local_promotable(scan, fi)
         let cold = bok && (attr_cold[fi] || cc_only_cold_calls(scan, fi))
         // Cold callees do not preserve low FP/vector argument registers, so
-        // exclude them from both the Internal candidate and pinned sets.
-        if cold { already_internal[fi] = false }
-        let vok = bok && !cold && scan.local_no_vpr[fi]
+        // drop them from the pinned set; `check_vpr` already excluded `!decl_ok`
+        // and `attr_cold`, and `cc_resolve_local_no_vpr` clears non-promotable
+        // and cold-call-only entries from `scan.local_no_vpr`.
+        if cold {
+            already_internal[fi] = false
+        }
         base_ok.push(bok)
         is_cold.push(cold)
-        vpr_ok.push(vok)
     }
 
-    callconv_propagate_no_vpr(
-        mut vpr_ok,
-        scan.edge_start.view_of(),
-        scan.edge_len.view_of(),
-        scan.edges.view_of(),
-        already_internal.view_of(),
-    )
+    cc_resolve_local_no_vpr(mut scan, level, already_internal.view_of())
 
     let changed = false
     for fi in 0..nf {
@@ -569,7 +597,7 @@ priv fn run_callconv_select(mut m: backend.ir.Module, level: Level) -> bool {
         let old_cc = m.sigs[old_sid.idx()].cc
         let target_cc: backend.ir.CallConv = if is_cold[fi] {
             .Cold
-        } else if vpr_ok[fi] {
+        } else if scan.local_no_vpr[fi] {
             .Internal
         } else {
             old_cc

@@ -118,7 +118,8 @@ test "ra_ion: ion_emit_update_cache orders edits, uses, early defs, hi/lo clobbe
     clob.add(r4)
     clob.add(r65)
 
-    ion_emit_update_cache(ops.view_of(), 2, 0, ops.len(), clob, out, mut eb)
+    let empty_units: Vec<u8> = []
+    ion_emit_update_cache(ops.view_of(), empty_units.view_of(), 2, 0, ops.len(), clob, PRegSet.empty(), out, mut eb)
 
     // r0 cleared by before_edit; r1 cleared by dying Use (lr_to == cur_pt);
     // r2 cached from live spilled Use; r3 EarlyDef killed by clobber;
@@ -281,6 +282,7 @@ test "ra_ion: ion_emit_block_dse drops dead spill stores and preserves live, wid
         float_regs: empty_regs.view_of(),
         int_mask: PRegSet.empty(),
         float_mask: PRegSet.empty(),
+        has_low64: false,
     }
     let wide_store = Edit { from: .Reg(r1), to: .Stack(4), class: .Float, units: 2, is_evac: false }
     let out = IonEmitOut {

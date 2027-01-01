@@ -9814,3 +9814,118 @@ define i64 @copy_v3i32_byte(i64 %idx) {
         }
     }
 }
+
+test "import rejects protected visibility and common linkage" {
+    let bad_protected: Vec<str> = [
+        "define protected void @f() {\n  ret void\n}\n",
+        "define dso_local protected void @f() {\n  ret void\n}\n",
+        "declare protected void @f()\n",
+        "@g = protected global i32 0, align 4\n",
+        "@g = external protected global i32, align 4\n",
+        "@g = weak protected global i32 0, align 4\n",
+        "@g = global i32 0, align 4\n@a = protected alias i32, ptr @g\n",
+    ]
+    for i in 0..bad_protected.len() {
+        let res = try import_module(bad_protected[i].clone(), "bad_protected_$i")
+        let .Err(e) = res else {
+            assert false
+            return
+        }
+        match e {
+            .Unsupported { item: _, at: _, what } => {
+                assert std.text.contains(what, "protected")
+            }
+            _ => assert false,
+        }
+    }
+
+    let bad_common: Vec<str> = [
+        "@g = common global i32 0, align 4\n",
+        "@g = common dso_local global i32 0, align 4\n",
+        "@g = common dso_local local_unnamed_addr global i32 0, align 4\n",
+        "@g = common hidden global i32 0, align 4\n",
+    ]
+    for i in 0..bad_common.len() {
+        let res = try import_module(bad_common[i].clone(), "bad_common_$i")
+        let .Err(e) = res else {
+            assert false
+            return
+        }
+        match e {
+            .Unsupported { item: _, at: _, what } => {
+                assert std.text.contains(what, "common")
+            }
+            _ => assert false,
+        }
+    }
+
+    // LLVM IR places linkage before preemption specifier, so dso_local before common is malformed.
+    assert lli_test_is_malformed("@g = dso_local common global i32 0, align 4\n", "bad_dso_local_common")
+
+    let ok_src = r#"
+@g_weak = weak global i32 0, align 4
+@g_hidden = hidden global i32 0, align 4
+@g_lo = linkonce global i32 0, align 4
+@g_odr = linkonce_odr global i32 0, align 4
+@g_def = default global i32 0, align 4
+
+define weak i32 @f_weak() { ret i32 1 }
+define hidden i32 @f_hidden() { ret i32 2 }
+define linkonce i32 @f_lo() { ret i32 3 }
+define linkonce_odr i32 @f_odr() { ret i32 4 }
+define default i32 @f_def() { ret i32 5 }
+declare hidden void @d_hidden()
+declare default void @d_def()
+"#
+    let .Ok(m) = try import_module(ok_src, "linkage_vis_ok") else {
+        assert false
+        return
+    }
+    assert lli_test_verify_ok(m)
+
+    let .Some(g_weak) = m.find_global("g_weak") else { assert false; return }
+    let .Some(g_hidden) = m.find_global("g_hidden") else { assert false; return }
+    let .Some(g_lo) = m.find_global("g_lo") else { assert false; return }
+    let .Some(g_odr) = m.find_global("g_odr") else { assert false; return }
+    let .Some(g_def) = m.find_global("g_def") else { assert false; return }
+    assert m.globals[g_weak.idx()].linkage == .Weak && !m.globals[g_weak.idx()].hidden
+    assert m.globals[g_hidden.idx()].linkage == .External && m.globals[g_hidden.idx()].hidden
+    assert m.globals[g_lo.idx()].linkage == .LinkOnce && !m.globals[g_lo.idx()].hidden
+    assert m.globals[g_odr.idx()].linkage == .LinkOnceOdr && !m.globals[g_odr.idx()].hidden
+    assert m.globals[g_def.idx()].linkage == .External && !m.globals[g_def.idx()].hidden
+
+    let .Some(f_weak) = m.find_func("f_weak") else { assert false; return }
+    let .Some(f_hidden) = m.find_func("f_hidden") else { assert false; return }
+    let .Some(f_lo) = m.find_func("f_lo") else { assert false; return }
+    let .Some(f_odr) = m.find_func("f_odr") else { assert false; return }
+    let .Some(f_def) = m.find_func("f_def") else { assert false; return }
+    let .Some(d_hidden) = m.find_func("d_hidden") else { assert false; return }
+    let .Some(d_def) = m.find_func("d_def") else { assert false; return }
+    assert m.funcs[f_weak.idx()].linkage == .Weak
+    assert m.funcs[f_hidden.idx()].linkage == .External && (m.funcs[f_hidden.idx()].attrs & backend.ir.FATTR_HIDDEN) != 0
+    assert m.funcs[f_lo.idx()].linkage == .LinkOnce
+    assert m.funcs[f_odr.idx()].linkage == .LinkOnceOdr
+    assert m.funcs[f_def.idx()].linkage == .External && (m.funcs[f_def.idx()].attrs & backend.ir.FATTR_HIDDEN) == 0
+    assert m.funcs[d_hidden.idx()].linkage == .Import && (m.funcs[d_hidden.idx()].attrs & backend.ir.FATTR_HIDDEN) != 0
+    assert m.funcs[d_def.idx()].linkage == .Import && (m.funcs[d_def.idx()].attrs & backend.ir.FATTR_HIDDEN) == 0
+}
+
+test "import rejects appending linkage except on special LLVM arrays" {
+    assert lli_test_is_unsupported("@g = appending global [1 x i32] [i32 1]\n", "appending_global")
+    assert lli_test_is_unsupported("declare appending void @f()\n", "appending_func")
+    let ok_src = r#"target triple = "x86_64-unknown-linux-gnu"
+@g = internal global i32 1, align 4
+@gc = internal global i32 2, align 4
+define internal void @ctor() { ret void }
+define internal void @dtor() { ret void }
+@llvm.used = appending global [1 x ptr] [ptr @g], section "llvm.metadata"
+@llvm.compiler.used = appending global [1 x ptr] [ptr @gc], section "llvm.metadata"
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @ctor, ptr null }]
+@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @dtor, ptr null }]
+"#
+    let .Ok(m) = try import_module(ok_src, "appending_special_ok") else {
+        assert false
+        return
+    }
+    assert lli_test_verify_ok(m)
+}

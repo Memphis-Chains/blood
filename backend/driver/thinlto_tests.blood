@@ -1249,3 +1249,143 @@ entry:
     assert post0 is .Ok(_)
     assert (try backend.ir.verify_module(m0)) is .Ok(_)
 }
+
+priv fn tl_t_link_gate_pair(options: Options) -> (Vec<ThinLinkedShard>, backend.opt.ThinLtoStats) fails { Error } {
+    let s0_src = r#"
+define hidden i64 @leaf(i64 %x) {
+entry:
+  %r = add i64 %x, 1
+  ret i64 %r
+}
+
+define hidden i64 @big_leaf(i64 %x) noinline {
+entry:
+  %r = add i64 %x, 2
+  ret i64 %r
+}
+
+define hidden i64 @only_home(i64 %x) {
+entry:
+  %r = add i64 %x, 3
+  ret i64 %r
+}
+"#
+    let s1_src = r#"
+declare i64 @leaf(i64)
+declare i64 @big_leaf(i64)
+
+define i64 @caller(i64 %x) {
+entry:
+  %a = call i64 @leaf(i64 %x)
+  %b = call i64 @big_leaf(i64 %a)
+  ret i64 %b
+}
+"#
+    let policy = thinlto_policy(options)
+    let m0 = tl_t_load_ll(s0_src, options)?
+    let m1 = tl_t_load_ll(s1_src, options)?
+    let shards: Vec<ThinShard> = [
+        prepare_thin_shard(move m0, 0, policy, [], false, .Clean),
+        prepare_thin_shard(move m1, 1, policy, [], false, .Clean),
+    ]
+    link_thinlto(move shards, policy)?
+}
+
+test "thinlto_policy and link_thinlto honor pass_list, skip_ipo_global, and summary level" {
+    // Baseline O2 whole-program imports @leaf, propagates attrs to @big_leaf,
+    // promotes custom CC, and internalizes @only_home.
+    let o_base = drv_t_options(.X64Linux, .O2)
+    o_base.opt.whole_program = true
+    let (_base_linked, base_st) = tl_t_link_gate_pair(o_base)?
+    assert base_st.imported_funcs == 1
+    assert base_st.propagated_funcs >= 1
+    assert base_st.promoted_internal >= 1
+    assert base_st.internalized_funcs == 1
+
+    // Custom --passes=dce disables all cross-shard ThinLTO edits.
+    let o_dce = drv_t_options(.X64Linux, .O2)
+    o_dce.opt.whole_program = true
+    let dce_pl: Vec<str> = ["dce"]
+    o_dce.opt.pass_list = .Some(move dce_pl)
+    let p_dce = thinlto_policy(o_dce)
+    assert p_dce.max_insts == 0 && p_dce.max_shard_import_insts == 0 && p_dce.max_depth == 0
+    assert p_dce.hot_scale_pct == 100
+    assert !p_dce.deduce_attrs && !p_dce.propagate_attrs
+    assert !p_dce.allow_custom_cc && !p_dce.allow_cold_cc
+    assert !p_dce.allow_ipcp && !p_dce.allow_internalize
+    let (dce_linked, dce_st) = tl_t_link_gate_pair(o_dce)?
+    assert dce_st.imported_funcs == 0
+    assert dce_st.propagated_funcs == 0 && dce_st.propagated_params == 0 && dce_st.propagated_globals == 0
+    assert dce_st.promoted_cold == 0 && dce_st.promoted_internal == 0
+    assert dce_st.internalized_funcs == 0
+    assert dce_linked[0].attr_state == .Clean && dce_linked[1].attr_state == .Clean
+
+    // skip_ipo_global disables all cross-shard ThinLTO edits.
+    let o_skip = drv_t_options(.X64Linux, .O2)
+    o_skip.opt.whole_program = true
+    o_skip.opt.skip_ipo_global = true
+    let p_skip = thinlto_policy(o_skip)
+    assert p_skip == p_dce
+    let (skip_linked, skip_st) = tl_t_link_gate_pair(o_skip)?
+    assert skip_st.imported_funcs == 0
+    assert skip_st.propagated_funcs == 0 && skip_st.propagated_params == 0 && skip_st.propagated_globals == 0
+    assert skip_st.promoted_cold == 0 && skip_st.promoted_internal == 0
+    assert skip_st.internalized_funcs == 0
+    assert skip_linked[0].attr_state == .Clean && skip_linked[1].attr_state == .Clean
+
+    // Selective pass_list enables only the matching ThinLTO steps.
+    let o_sel = drv_t_options(.X64Linux, .O2)
+    let sel_pl: Vec<str> = ["inline", "fnattr"]
+    o_sel.opt.pass_list = .Some(move sel_pl)
+    let p_sel = thinlto_policy(o_sel)
+    assert p_sel.max_insts > 0 && p_sel.deduce_attrs && p_sel.propagate_attrs
+    assert !p_sel.allow_custom_cc && !p_sel.allow_cold_cc && !p_sel.allow_ipcp && !p_sel.allow_internalize
+
+    let o_ipo = drv_t_options(.X64Linux, .O2)
+    let ipo_pl: Vec<str> = ["arg_promote", "ipcp", "global_dce"]
+    o_ipo.opt.pass_list = .Some(move ipo_pl)
+    let p_ipo = thinlto_policy(o_ipo)
+    assert p_ipo.max_insts == 0 && !p_ipo.deduce_attrs && !p_ipo.propagate_attrs
+    assert p_ipo.allow_custom_cc && p_ipo.allow_cold_cc && p_ipo.allow_ipcp && p_ipo.allow_internalize
+
+    // --passes=ipcp alone cannot run home-closed IPCP without global_dce.
+    let o_ipcp = drv_t_options(.X64Linux, .O2)
+    o_ipcp.opt.whole_program = true
+    let ipcp_pl: Vec<str> = ["ipcp"]
+    o_ipcp.opt.pass_list = .Some(move ipcp_pl)
+    let p_ipcp = thinlto_policy(o_ipcp)
+    assert !p_ipcp.allow_ipcp && !p_ipcp.allow_internalize
+
+    // O0 disables attribute propagation and internalization; O1 keeps
+    // attribute propagation and disables internalization and home-closed IPCP.
+    let o_o0 = drv_t_options(.X64Linux, .O0)
+    o_o0.opt.whole_program = true
+    let p_o0 = thinlto_policy(o_o0)
+    assert !p_o0.deduce_attrs && !p_o0.propagate_attrs
+    assert !p_o0.allow_internalize && !p_o0.allow_ipcp
+
+    let o_o1 = drv_t_options(.X64Linux, .O1)
+    o_o1.opt.whole_program = true
+    let p_o1 = thinlto_policy(o_o1)
+    assert p_o1.deduce_attrs && p_o1.propagate_attrs
+    assert !p_o1.allow_internalize && !p_o1.allow_ipcp
+
+    // Mismatched ThinShardSummary.level fails closed with a typed driver.Error.
+    let p_o2 = backend.opt.ThinLtoPolicy.for_level(.O2, false)
+    let p_os = backend.opt.ThinLtoPolicy.for_level(.Os, false)
+    let bm0 = backend.ir.Module.new("lvl0")
+    let bm1 = backend.ir.Module.new("lvl1")
+    let bad_shards: Vec<ThinShard> = [
+        prepare_thin_shard(move bm0, 0, p_o2, [], false, .Clean),
+        prepare_thin_shard(move bm1, 1, p_os, [], false, .Clean),
+    ]
+    let bad_res = try link_thinlto(move bad_shards, p_o2)
+    let bad_ok = match bad_res {
+        .Ok(_) => false,
+        .Err(e) => match e {
+            .Internal { item, what } => item == "thinlto" && what == "summary level does not match policy level",
+            .Unsupported { item: _, what: _ } | .Malformed { item: _, at: _, what: _ } => false,
+        },
+    }
+    assert bad_ok
+}

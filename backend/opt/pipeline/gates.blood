@@ -216,6 +216,9 @@ priv enum SroaUnroll {
 priv struct FuncPipeState {
     last_run: Vec<u32>,
     last_chg: Vec<u32>,
+    // Precomputed once from `PassInfo.produces` (indexed by trailing_zeros of
+    // `OLIB_PROD_*`); preserved across `fps_reset` for O(1) step lookups.
+    prod_masks: Vec<u64>,
     seq: u32,
     chg_mask: u64,
     clean_mask: u64,
@@ -245,9 +248,12 @@ priv fn fps_new() -> FuncPipeState {
         last_run.push(0)
         last_chg.push(0)
     }
+    let prod_masks: Vec<u64> = Vec.with_capacity<u64>(OLIB_PROD_COUNT)
+    olib_fill_prod_masks(mut prod_masks)
     FuncPipeState {
         last_run: move last_run,
         last_chg: move last_chg,
+        prod_masks: move prod_masks,
         seq: 0,
         chg_mask: 0,
         clean_mask: 0,
@@ -343,125 +349,46 @@ priv fn fps_last_changed(st: FuncPipeState, p: Pass) -> bool {
     lr != 0 && st.last_chg[ti] == lr
 }
 
-@inline
-priv fn olib_vec_producers() -> u64 {
-    olib_pass_bit(.LoopVectorize) | olib_pass_bit(.Slp) | olib_pass_bit(.VecCombine)
-}
-
-@inline
-priv fn olib_mid_flow_producers() -> u64 {
-    olib_pass_bit(.LoopVectorize) |
-        olib_pass_bit(.LoopUnroll) |
-        olib_pass_bit(.IfConv)
-}
-
-@inline
-priv fn olib_post_loop_mid_ic_producers() -> u64 {
-    olib_pass_bit(.LoopUnswitch) |
-        olib_pass_bit(.Sroa) |
-        olib_pass_bit(.LoopUnroll) |
-        olib_pass_bit(.LoopIdiom) |
-        olib_pass_bit(.IvSimplify) |
-        olib_pass_bit(.VecCombine)
-}
-
-@inline
-priv fn olib_post_loop_ic_producers() -> u64 {
-    // `.Cse` is intentionally left to `LateTailIc` to avoid triggering a
-    // `MidLoopCse -> PostLoopIc -> PostLoopCse -> LateTailIc` chain when no
-    // loop/vector/LSR/SROA/IfConv/Prove pass changed.
-    olib_vec_producers() |
-        olib_pass_bit(.LoopRunroll) |
-        olib_pass_bit(.LoopUnroll) |
-        olib_pass_bit(.Lsr) |
-        olib_pass_bit(.Sroa) |
-        olib_pass_bit(.IfConv) |
-        olib_pass_bit(.Prove)
-}
-
-@inline
-priv fn olib_late_tail_ic_producers() -> u64 {
-    // `-O2` drops `PostLoopMidIc` and `PostLoopIc` (and `PostRotateIc` in the
-    // acyclic schedule), so `LateTailIc` must cover both loop-IC producer sets
-    // in addition to the late epilogue passes. At `-O1`/`-O3`/`-Os`/`-Oz` those
-    // earlier `InstCombine` steps already ran and refreshed `last_run`.
-    olib_post_loop_ic_producers() |
-        olib_post_loop_mid_ic_producers() |
-        olib_pass_bit(.MulDiv) |
-        olib_pass_bit(.Cse) |
-        olib_pass_bit(.JumpThread) |
-        olib_pass_bit(.InlineMemcmp) |
-        olib_pass_bit(.CfgSimplify)
-}
-
-@inline
-priv fn olib_early_cse_producers() -> u64 {
-    olib_pass_bit(.Sccp) |
-        olib_pass_bit(.MemcpyOpt) |
-        olib_pass_bit(.InlineMemcmp) |
-        olib_pass_bit(.LoopRotate) |
-        olib_pass_bit(.LoopIdiom) |
-        olib_pass_bit(.LoopUnswitch) |
-        olib_pass_bit(.IvSimplify)
-}
-
-// Producer bitmask for pass-level rerun checks once a pass has already run.
+// Producer bitmask for pass-level rerun checks once a pass has already run,
+// owned directly by `PassInfo.rerun_producers`.
 @inline
 priv fn olib_pass_rerun_producers(p: Pass) -> u64 {
-    match p {
-        .LoopRotate => olib_pass_bit(.Prove),
-        .LoopIdiom => olib_pass_bit(.Prove) | olib_pass_bit(.Licm) | olib_pass_bit(.LoopUnswitch) | olib_pass_bit(.LoopUnroll),
-        .LoopUnroll => olib_pass_bit(.IvSimplify) | olib_pass_bit(.Sroa) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.Prove),
-        _ => 0,
-    }
+    olib_pass_info(p).rerun_producers
 }
 
-// Single source of truth for `changed_since` producer bitmasks keyed by `PipeRole`
-// (`FUNC_PASS_COUNT <= 64`, indexed by `olib_pass_bit`). Shared by `olib_pipe_role_skip`,
-// `olib_pipe_skip_after_prev`, and `olib_step_wants_full`.
+// Exhaustive mapping from `PipeRole` to its `PassInfo.produces` channel bit
+// (`0` when the role is not gated by a `changed_since` producer mask).
 @inline
-priv fn olib_role_producers(role: PipeRole) -> u64 {
+priv fn olib_role_prod_bit(role: PipeRole) -> u64 {
     match role {
-        .PostMemcpySroa => olib_pass_bit(.MemcpyOpt) | olib_pass_bit(.InlineMemcmp),
-        .PostIdiomMemcpy => olib_pass_bit(.LoopIdiom),
-        .PostRotateProve => olib_pass_bit(.LoopRotate) | olib_pass_bit(.LoopIdiom),
-        .PostRotateIc => olib_pass_bit(.Prove) | olib_pass_bit(.LoopRotate) | olib_pass_bit(.LoopIdiom) |
-            olib_pass_bit(.MemcpyOpt) | olib_pass_bit(.InlineMemcmp) | olib_pass_bit(.Sccp) |
-            olib_pass_bit(.Slp) | olib_pass_bit(.VecCombine),
-        .MidLoopSroa => olib_pass_bit(.MemcpyOpt) |
-            olib_pass_bit(.LoopIdiom) | olib_pass_bit(.InlineMemcmp) | olib_pass_bit(.LoopUnswitch),
-        .PostUnrollSimplify => olib_pass_bit(.LoopUnroll) | olib_pass_bit(.Sroa),
-        .PostUnrollIdiom => olib_pass_bit(.LoopUnroll),
-        .PostUnrollSroa => olib_pass_bit(.LoopUnroll) | olib_pass_bit(.LoopIdiom),
-        .PostLoopMidIc => olib_post_loop_mid_ic_producers(),
-        .MidLoopCse => olib_pass_bit(.LoopRotate) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.LoopUnswitch) |
-            olib_pass_bit(.LoopUnroll) | olib_pass_bit(.IvSimplify) | olib_pass_bit(.Sroa),
-        .MidLoopLicm => olib_pass_bit(.Cse) | olib_pass_bit(.IvSimplify) | olib_pass_bit(.LoopUnroll) |
-            olib_pass_bit(.LoopUnswitch) | olib_pass_bit(.InstCombine) | olib_pass_bit(.Sroa),
-        .PreVecProve => olib_pass_bit(.IvSimplify) | olib_pass_bit(.LoopUnroll),
-        .PreVecSimplify | .PostVecSroa => olib_pass_bit(.LoopUnroll),
-        .PreVecIc => olib_pass_bit(.IfConv),
-        .PostVecCombine => olib_pass_bit(.Cse) | olib_pass_bit(.InstCombine) | olib_pass_bit(.LoopUnroll) |
-            olib_pass_bit(.Sroa) | olib_pass_bit(.Slp) | olib_pass_bit(.MemcpyOpt) | olib_pass_bit(.LoopVectorize),
-        .PostVecLicm => olib_vec_producers(),
-        .PreRunrollSimplify => olib_mid_flow_producers() | olib_pass_bit(.Prove),
-        .PostLsrSimplify => olib_mid_flow_producers() | olib_pass_bit(.LoopRunroll) | olib_pass_bit(.Prove),
-        .PostLoopSroa => olib_vec_producers() | olib_pass_bit(.LoopRunroll) | olib_pass_bit(.LoopUnroll),
-        .PostLoopIc => olib_post_loop_ic_producers(),
-        .PostLoopCse => olib_vec_producers() | olib_pass_bit(.LoopUnroll) |
-            olib_pass_bit(.LoopRunroll) | olib_pass_bit(.Lsr) | olib_pass_bit(.IfConv) | olib_pass_bit(.Sroa) |
-            olib_pass_bit(.MulDiv) | olib_pass_bit(.InstCombine) | olib_pass_bit(.Prove) | olib_pass_bit(.Licm),
-        .PostThreadSimplify => olib_pass_bit(.JumpThread) | olib_pass_bit(.IfConv),
-        .PostThreadCse => olib_pass_bit(.JumpThread),
-        .LateProve => olib_pass_bit(.JumpThread) | olib_pass_bit(.IfConv) | olib_pass_bit(.LoopUnroll) |
-            olib_pass_bit(.LoopRunroll) | olib_pass_bit(.LoopUnswitch) | olib_pass_bit(.LoopVectorize) |
-            olib_pass_bit(.IvSimplify) | olib_pass_bit(.Sroa),
-        .LateTailIc => olib_late_tail_ic_producers(),
-        .LateMemcpy => olib_pass_bit(.Sccp) | olib_pass_bit(.Prove) | olib_pass_bit(.CfgSimplify) |
-            olib_pass_bit(.JumpThread) | olib_pass_bit(.IfConv) | olib_pass_bit(.Dse) |
-            olib_pass_bit(.InstCombine) | olib_pass_bit(.Sroa) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.LoopUnroll),
-        .LateDse => olib_pass_bit(.MemcpyOpt) | olib_pass_bit(.JumpThread) |
-            olib_pass_bit(.InlineMemcmp) | olib_pass_bit(.LoopIdiom),
+        .PostMemcpySroa => OLIB_PROD_POST_MEMCPY_SROA,
+        .PostIdiomMemcpy => OLIB_PROD_POST_IDIOM_MEMCPY,
+        .PostRotateProve => OLIB_PROD_POST_ROTATE_PROVE,
+        .PostRotateIc => OLIB_PROD_POST_ROTATE_IC,
+        .MidLoopSroa => OLIB_PROD_MID_LOOP_SROA,
+        .PostUnrollSimplify => OLIB_PROD_POST_UNROLL_SIMPLIFY,
+        .PostUnrollIdiom => OLIB_PROD_POST_UNROLL_IDIOM,
+        .PostUnrollSroa => OLIB_PROD_POST_UNROLL_SROA,
+        .PostLoopMidIc => OLIB_PROD_POST_LOOP_MID_IC,
+        .MidLoopCse => OLIB_PROD_MID_LOOP_CSE,
+        .MidLoopLicm => OLIB_PROD_MID_LOOP_LICM,
+        .PreVecProve => OLIB_PROD_PRE_VEC_PROVE,
+        .PreVecSimplify => OLIB_PROD_PRE_VEC_SIMPLIFY,
+        .PreVecIc => OLIB_PROD_PRE_VEC_IC,
+        .PostVecSroa => OLIB_PROD_POST_VEC_SROA,
+        .PostVecCombine => OLIB_PROD_POST_VEC_COMBINE,
+        .PostVecLicm => OLIB_PROD_POST_VEC_LICM,
+        .PreRunrollSimplify => OLIB_PROD_PRE_RUNROLL_SIMPLIFY,
+        .PostLsrSimplify => OLIB_PROD_POST_LSR_SIMPLIFY,
+        .PostLoopSroa => OLIB_PROD_POST_LOOP_SROA,
+        .PostLoopIc => OLIB_PROD_POST_LOOP_IC,
+        .PostLoopCse => OLIB_PROD_POST_LOOP_CSE,
+        .PostThreadSimplify => OLIB_PROD_POST_THREAD_SIMPLIFY,
+        .PostThreadCse => OLIB_PROD_POST_THREAD_CSE,
+        .LateProve => OLIB_PROD_LATE_PROVE,
+        .LateTailIc => OLIB_PROD_LATE_TAIL_IC,
+        .LateMemcpy => OLIB_PROD_LATE_MEMCPY,
+        .LateDse => OLIB_PROD_LATE_DSE,
         .Normal | .EarlyCse | .EarlyCompact | .LateEntrySimplify | .LateEntrySroa |
         .LateEntryMemcpy | .LateEntryIc | .PostProveMemcmp | .TinyProve |
         .PreVecIfConv | .PreVecLicm | .PostRunrollIc |
@@ -471,8 +398,14 @@ priv fn olib_role_producers(role: PipeRole) -> u64 {
 }
 
 @inline
+priv fn fps_prod_dirty(st: FuncPipeState, prod_bit: u64, dst: Pass) -> bool {
+    if prod_bit == 0 { return false }
+    fps_any_changed_since(st, st.prod_masks[std.u64.trailing_zeros(prod_bit)], dst)
+}
+
+@inline
 priv fn fps_role_dirty(st: FuncPipeState, role: PipeRole, dst: Pass) -> bool {
-    fps_any_changed_since(st, olib_role_producers(role), dst)
+    fps_prod_dirty(st, olib_role_prod_bit(role), dst)
 }
 
 @inline
@@ -531,7 +464,7 @@ priv fn olib_pipe_role_skip(st: FuncPipeState, role: PipeRole) -> bool {
         .PostRotateIc | .PostLoopMidIc | .PostLoopIc | .LateTailIc => fps_ran(st, .InstCombine) && !fps_role_dirty(st, role, .InstCombine),
         .MidLoopCse => (fps_ran(st, .Cse) || st.early_cse_clean) && !fps_role_dirty(st, role, .Cse),
         .MidLoopLicm => fps_ran(st, .Licm) && !fps_role_dirty(st, role, .Licm),
-        .PostLoopCse => (fps_ran(st, .Cse) || (st.early_cse_clean && !fps_any_changed_since(st, olib_early_cse_producers(), .Cse))) && !fps_role_dirty(st, role, .Cse),
+        .PostLoopCse => (fps_ran(st, .Cse) || (st.early_cse_clean && !fps_prod_dirty(st, OLIB_PROD_EARLY_CSE, .Cse))) && !fps_role_dirty(st, role, .Cse),
         .PostThreadCse => !fps_role_dirty(st, role, .Cse),
         .LateMemcpy => fps_ran(st, .MemcpyOpt) && !fps_role_dirty(st, role, .MemcpyOpt),
         .LateDse => fps_ran(st, .Dse) && !fps_late_dse_dirty(st),
@@ -572,8 +505,7 @@ priv fn olib_pipe_skip_after_prev(st: FuncPipeState, prev: Pass, step: PipeStep,
         if st.flow_dirty == .Clean { return true }
         let prove_since_flow = fps_changed_since(st, .Prove, .CfgSimplify)
         if prev == .Sccp && !st.prev_changed && st.flow_dirty != .Full {
-            let sccp_flow_mask = olib_pass_bit(.InstCombine) | olib_pass_bit(.Sroa) | olib_pass_bit(.InlineMemcmp)
-            if !fps_any_changed_since(st, sccp_flow_mask, .CfgSimplify) { return true }
+            if !fps_prod_dirty(st, OLIB_PROD_SCCP_FLOW, .CfgSimplify) { return true }
         }
         if prev == .LoopRotate && !st.prev_changed && !prove_since_flow { return true }
         if prev == .LoopUnswitch && !st.prev_changed { return true }
@@ -660,6 +592,11 @@ priv fn olib_pipe_ensure_backedge(mut st: FuncPipeState, f: backend.ir.Func, ac:
     }
 }
 
+// Why a pipeline step ran or was skipped. Only `Idempotent` and `ExactGate`
+// claim the pass is an exact no-op on the current IR and are checked by
+// `--verify-gates`. `AfterPrev` and `Heuristic` are intentional schedule and
+// compile-time heuristic skips (not exact no-op claims) and stay excluded from
+// `--verify-gates`.
 @derive(Copy, Eq)
 priv enum SkipReason {
     Run,

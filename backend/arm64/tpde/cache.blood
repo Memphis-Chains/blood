@@ -54,14 +54,14 @@ priv fn a64_tp_alloc_fpr(mut ctx: A64TpdeState, f: backend.ir.Func) -> u8 fails 
 // Allocate a destination GPR, reusing `hint` if it was just freed by `dec_use`.
 // Only call when the emitted sequence safely allows `dst == hint`.
 priv fn a64_tp_alloc_dst_gpr(mut ctx: A64TpdeState, f: backend.ir.Func, hint: u8) -> u8 fails { backend.codegen.Error } {
-    if hint < 16 && ctx.cache.gpr.val[hint.to_u64()] == A64_TP_NONE {
+    if a64_tp_is_alloc_gpr(hint) && ctx.cache.gpr.val[hint.to_u64()] == A64_TP_NONE {
         return hint
     }
     a64_tp_alloc_gpr(mut ctx, f)?
 }
 
 priv fn a64_tp_alloc_dst_fpr(mut ctx: A64TpdeState, f: backend.ir.Func, hint: u8) -> u8 fails { backend.codegen.Error } {
-    if hint < 30 && (hint < 8 || hint >= 16) && ctx.cache.fpr.val[hint.to_u64()] == A64_TP_NONE {
+    if a64_tp_is_alloc_fpr(hint) && ctx.cache.fpr.val[hint.to_u64()] == A64_TP_NONE {
         return hint
     }
     a64_tp_alloc_fpr(mut ctx, f)?

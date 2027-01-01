@@ -325,6 +325,56 @@ test "thinlto home-closed extra_closed devirtualizes and preserves linkage and A
     assert tl_t_bytes_eq(e1.view_of(), re1.view_of())
 }
 
+test "thinlto home-closed IPCP skips O1 and runs at O2 and O3" {
+    assert !ipcp_level_enabled(.O0)
+    assert !ipcp_level_enabled(.O1)
+    assert ipcp_level_enabled(.O2)
+    assert ipcp_level_enabled(.O3)
+    assert ipcp_level_enabled(.Os)
+    assert ipcp_level_enabled(.Oz)
+
+    let (o1_a, o1_b) = ipcp_cl_build_thin_pair()?
+    let o1_mods = tl_t_pair(move o1_a, move o1_b)
+    let o1_sums: Vec<ThinShardSummary> = [
+        thinlto_summarize(o1_mods[0], 0, .O1),
+        thinlto_summarize(o1_mods[1], 1, .O1),
+    ]
+    let o1_pol = ThinLtoPolicy.for_level(.O1, true)
+    assert !o1_pol.allow_ipcp
+    let (_o1_st, _o1_dirty) = thinlto_apply_with_summaries(mut o1_mods, o1_sums.view_of(), o1_pol)?
+    backend.ir.verify_module(o1_mods[0])?
+    backend.ir.verify_module(o1_mods[1])?
+    // `@api` is still imported at O1 (leaving `@wrap` home-closed), yet IPCP stays off.
+    assert tl_t_func_linkage(o1_mods[1], "api") == .Some(.AvailableExternally)
+    assert tl_t_func_linkage(o1_mods[0], "wrap") == .Some(.External)
+    assert ipcp_cl_count_op(o1_mods[0], "wrap", .CallIndirect) == 1
+    assert ipcp_cl_count_call(o1_mods[0], "wrap", "cmp") == 0
+    assert ipcp_cl_count_op(o1_mods[0], "sort_iter", .CallIndirect) == 1
+    assert ipcp_cl_count_call(o1_mods[0], "sort_iter", "cmp") == 0
+
+    let run_levels: [Level; 2] = [.O2, .O3]
+    for li in 0..2 {
+        let lvl = run_levels[li]
+        let (a0, a1) = ipcp_cl_build_thin_pair()?
+        let mods = tl_t_pair(move a0, move a1)
+        let sums: Vec<ThinShardSummary> = [
+            thinlto_summarize(mods[0], 0, lvl),
+            thinlto_summarize(mods[1], 1, lvl),
+        ]
+        let pol = ThinLtoPolicy.for_level(lvl, true)
+        assert pol.allow_ipcp
+        let (_st, dirty) = thinlto_apply_with_summaries(mut mods, sums.view_of(), pol)?
+        backend.ir.verify_module(mods[0])?
+        backend.ir.verify_module(mods[1])?
+        assert dirty[0]
+        assert tl_t_func_linkage(mods[1], "api") == .Some(.AvailableExternally)
+        assert ipcp_cl_count_op(mods[0], "wrap", .CallIndirect) == 0
+        assert ipcp_cl_count_call(mods[0], "wrap", "cmp") == 1
+        assert ipcp_cl_count_op(mods[0], "sort_iter", .CallIndirect) == 0
+        assert ipcp_cl_count_call(mods[0], "sort_iter", "cmp") == 1
+    }
+}
+
 test "thinlto orig_ext_ref prevents home-closed closure IPCP" {
     let s0_src = r#"
 module "ipcp_tl_ext_s0"

@@ -146,6 +146,7 @@ priv fn iond_vmeta(def_lr: [u32], is_succ_arg: [bool]) -> IonVregMeta {
         can_remat: move remat,
         max_u_u8: 1,
         has_hi_preg: false,
+        has_low64: false,
     }
 }
 

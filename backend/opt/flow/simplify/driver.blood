@@ -350,22 +350,22 @@ priv fn cs_init_body_op(f: backend.ir.Func, ac: AnalysisCache, mut cs: SimplifyF
 
 priv fn cs_same_val_state(cs: SimplifyFlow, f: backend.ir.Func, meta_hit: bool) -> bool {
     meta_hit &&
-        cs.clean_valid &&
-        cs.clean_epoch == f.epoch &&
-        cs.clean_nv == f.val_ty.len() &&
-        cs.clean_ni == f.insts.len()
+        cs.cache.clean_valid &&
+        cs.cache.clean_epoch == f.epoch &&
+        cs.cache.clean_nv == f.val_ty.len() &&
+        cs.cache.clean_ni == f.insts.len()
 }
 
 priv fn cs_record_clean(mut cs: SimplifyFlow, f: backend.ir.Func, kind: CsCleanKind, st: CsLoopState) {
     cs_stamp_meta(mut cs, f)
     match kind {
-        .Dirty => { cs_clear_clean(mut cs) }
+        .Dirty => { cs_cache_clear_clean(mut cs.cache) }
         .Light | .Full => {
-            cs.clean_valid = true
-            cs.clean_full = kind == .Full
-            cs.clean_epoch = f.epoch
-            cs.clean_nv = f.val_ty.len()
-            cs.clean_ni = f.insts.len()
+            cs.cache.clean_valid = true
+            cs.cache.clean_full = kind == .Full
+            cs.cache.clean_epoch = f.epoch
+            cs.cache.clean_nv = f.val_ty.len()
+            cs.cache.clean_ni = f.insts.len()
         }
     }
     if !st.has_body_op {
@@ -383,10 +383,10 @@ priv fn cs_record_clean(mut cs: SimplifyFlow, f: backend.ir.Func, kind: CsCleanK
 priv fn cs_prepare_run(mut cs: SimplifyFlow, mut ac: AnalysisCache, f: backend.ir.Func, had_alias: bool) -> CsRunPrep {
     cs_ub_begin_run(mut cs.sc.ub, had_alias)
     let flow_hit = olib_cache_flow_matches(ac, f)
-    let meta_hit = flow_hit && cs_meta_stamp_matches(cs, f)
+    let meta_hit = flow_hit && cs_cache_meta_matches(cs.cache, f)
     if !meta_hit {
         cs_invalidate(mut cs)
-    } else if cs.meta_nv != f.val_ty.len() {
+    } else if cs.cache.meta_nv != f.val_ty.len() {
         cs_params_invalidate(mut cs.sc.params)
     }
     let dirty = CsDirty {
@@ -395,13 +395,13 @@ priv fn cs_prepare_run(mut cs: SimplifyFlow, mut ac: AnalysisCache, f: backend.i
     }
     cs_ensure_graph(mut ac, mut cs, f, mut dirty)
     let same_val_state = !had_alias && cs_same_val_state(cs, f, meta_hit)
-    let eo_ok = cs.eo_clean && f.emit_order.len() == ac.flow.rpo.len()
+    let eo_ok = cs.cache.eo_clean && f.emit_order.len() == ac.flow.rpo.len()
     CsRunPrep {
         meta_hit,
         same_val_state,
-        was_full: same_val_state && cs.clean_full,
+        was_full: same_val_state && cs.cache.clean_full,
         eo_ok,
-        merge_clean: meta_hit && cs.merge_clean,
+        merge_clean: meta_hit && cs.cache.merge_clean,
         dirty,
     }
 }
@@ -417,18 +417,18 @@ priv fn cs_finish_run(
     tail: CsTailOutcome,
 ) -> PassOutcome {
     cs_ensure_graph(mut ac, mut cs, f, mut st.dirty)
-    if cs.dead_preds {
+    if cs.cache.dead_preds {
         ac.flow.compact_dead_preds()
-        cs.dead_preds = false
+        cs.cache.dead_preds = false
     }
-    let eo_same = !st.any && meta_hit && cs.eo_clean &&
+    let eo_same = !st.any && meta_hit && cs.cache.eo_clean &&
         f.emit_order.len() == ac.flow.rpo.len() &&
         (f.emit_order.is_empty() || f.emit_order[0].id == f.entry.id)
     if !eo_same {
         if cs_rebuild_emit_order(mut f, mut ac.flow, mut cs.sc) {
             st.any = true
         }
-        cs.eo_clean = true
+        cs.cache.eo_clean = true
     }
     let (ub_approx, ub_blocked) = cs_ub_take_approx(mut cs.sc.ub)
     if ub_approx {
@@ -875,32 +875,84 @@ priv fn cs_step_scc_params(mut f: backend.ir.Func, mut ac: AnalysisCache, mut cs
 }
 
 @inline(always)
-priv fn cs_is_synced(cs: SimplifyFlow, ac: AnalysisCache) -> bool {
-    ac.cs_valid && ac.cs_token == cs.cs_token && cs.cs_gen == ac.gen
+priv fn cs_bind(mut ac: AnalysisCache) {
+    ac.cs_cache.gen = ac.gen
+    ac.cs_valid = true
+}
+
+priv fn cs_sync(mut cs: SimplifyFlow, mut ac: AnalysisCache) {
+    if !cs_cache_is_live(ac) {
+        cs_cache_invalidate(mut ac.cs_cache)
+        cs_bind(mut ac)
+    }
+    cs_invalidate(mut cs)
 }
 
 @inline(always)
-priv fn cs_bind(mut cs: SimplifyFlow, mut ac: AnalysisCache, token: u64) {
-    cs.cs_token = token
-    cs.cs_gen = ac.gen
-    ac.stamp_cs(token)
+priv fn cs_copy_cache_meta(src: SimplifyCache, mut dst: SimplifyCache) {
+    dst.gen = src.gen
+    dst.meta_valid = src.meta_valid
+    dst.meta_stamp = src.meta_stamp
+    dst.meta_nv = src.meta_nv
+    dst.dead_preds = src.dead_preds
+    dst.merge_clean = src.merge_clean
+    dst.clean_valid = src.clean_valid
+    dst.clean_full = src.clean_full
+    dst.eo_clean = src.eo_clean
+    dst.clean_epoch = src.clean_epoch
+    dst.clean_nv = src.clean_nv
+    dst.clean_ni = src.clean_ni
 }
 
-@overflow(wrap)
-priv fn cs_sync(mut cs: SimplifyFlow, mut ac: AnalysisCache) {
-    if !cs_is_synced(cs, ac) {
-        cs_invalidate(mut cs)
-        let base = if ac.cs_token > cs.cs_token { ac.cs_token } else { cs.cs_token }
-        let next: u64 = if base + 1 == 0 { 1 } else { base + 1 }
-        cs_bind(mut cs, mut ac, next)
-    }
+@inline(always)
+priv fn cs_swap_cached_sets(mut sc: SimplifyScratch, mut cc: SimplifyCache) {
+    std.mem.swap(mut sc.ub, mut cc.ub)
+    std.mem.swap(mut sc.body, mut cc.body)
+    std.mem.swap(mut sc.params, mut cc.params)
+    std.mem.swap(mut sc.cands, mut cc.cands)
+}
+
+// Moves `ac.cs_cache` into the ephemeral `cs` working buffer for one run.
+// `cs_sync` clears `cs` first so state from another `AnalysisCache` can never
+// be observed, and `std.mem.swap` transfers `Vec` buffers in O(1) with no
+// temporary empty-struct construction or drop.
+@inline(always)
+priv fn cs_checkout(mut cs: SimplifyFlow, mut ac: AnalysisCache) {
+    cs_sync(mut cs, mut ac)
+    cs_copy_cache_meta(ac.cs_cache, mut cs.cache)
+    cs_swap_cached_sets(mut cs.sc, mut ac.cs_cache)
+    ac.cs_cache.meta_valid = false
+    cs_cache_clear_clean(mut ac.cs_cache)
+}
+
+// Returns the working `cfg_simplify` metadata and cached sets from `cs` to
+// their owning `ac.cs_cache`, leaving `cs` invalidated while retaining `Vec`
+// capacities inside `ac.cs_cache`.
+@inline(always)
+priv fn cs_checkin(mut cs: SimplifyFlow, mut ac: AnalysisCache) {
+    cs_swap_cached_sets(mut cs.sc, mut ac.cs_cache)
+    cs_copy_cache_meta(cs.cache, mut ac.cs_cache)
+    cs_bind(mut ac)
+    cs_invalidate(mut cs)
 }
 
 priv fn run_cfg_simplify_cached(mut f: backend.ir.Func, mode: SimplifyMode, mut ac: AnalysisCache, mut cs: SimplifyFlow) -> PassOutcome {
-    cs_sync(mut cs, mut ac)
+    if mode == .BranchesOnly && olib_cache_flow_matches(ac, f) &&
+        cs_body_ops_absent(ac) && (ac.flow.term_mask & (backend.ir.FLOW_HAS_BRIF | backend.ir.FLOW_HAS_SWITCH)) == 0 {
+        cs_sync(mut cs, mut ac)
+        return cs_unconverged_noop()
+    }
+    cs_checkout(mut cs, mut ac)
+    let out = cs_run_cached_inner(mut f, mode, mut ac, mut cs)
+    cs_checkin(mut cs, mut ac)
+    out
+}
+
+priv fn cs_run_cached_inner(mut f: backend.ir.Func, mode: SimplifyMode, mut ac: AnalysisCache, mut cs: SimplifyFlow) -> PassOutcome {
     let flow_hit = olib_cache_flow_matches(ac, f)
     if ac.flow_valid && !flow_hit {
         ac.invalidate_flow()
+        cs_invalidate(mut cs)
     }
     if mode == .BranchesOnly {
         if !flow_hit {

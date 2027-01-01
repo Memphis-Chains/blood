@@ -39,6 +39,228 @@ priv fn flow_stamp_matches(s: FlowStamp, f: backend.ir.Func) -> bool {
         s.entry == f.entry.id
 }
 
+// Cached candidate block-ID lists for `cfg_simplify`. Owned by `AnalysisCache`
+// via `SimplifyCache` and swapped into `SimplifyScratch` only during a run.
+priv struct CsCands {
+    priv thread: Vec<u32>,
+    priv thread_valid: bool,
+    priv thread_unsorted: bool,
+    priv range: Vec<u32>,
+    priv range_valid: bool,
+    priv ret: Vec<u32>,
+    priv ret_valid: bool,
+    priv fold_dirty: Vec<u32>,
+    priv fold_nonlocal: Vec<u32>,
+    priv fold_all: bool,
+    priv fold_nonlocal_ok: bool,
+    priv fold_need_nonlocal: bool,
+}
+
+priv fn cs_cands_new() -> CsCands {
+    CsCands {
+        thread: [],
+        thread_valid: false,
+        thread_unsorted: false,
+        range: [],
+        range_valid: false,
+        ret: [],
+        ret_valid: false,
+        fold_dirty: [],
+        fold_nonlocal: [],
+        fold_all: true,
+        fold_nonlocal_ok: false,
+        fold_need_nonlocal: false,
+    }
+}
+
+@inline(always)
+priv fn cs_reset_loop_cands(mut cands: CsCands) {
+    cands.thread_valid = false
+    cands.thread_unsorted = false
+    cands.fold_all = true
+    cands.fold_nonlocal_ok = false
+    cands.fold_need_nonlocal = false
+    cands.fold_dirty.clear()
+}
+
+@inline(always)
+priv fn cs_cands_invalidate_derived(mut cands: CsCands) {
+    cands.range_valid = false
+    cands.ret_valid = false
+}
+
+@inline(always)
+priv fn cs_cands_invalidate(mut cands: CsCands) {
+    cs_cands_invalidate_derived(mut cands)
+    cs_reset_loop_cands(mut cands)
+}
+
+// Single-block use-site cache (`blk[val] = block_id | ir.NONE | USE_BLK_MULTI`)
+// and its function-state validity stamp.
+priv struct CsUseBlk {
+    priv blk: Vec<u32>,
+    priv scratch: Vec<backend.ir.Val>,
+    priv valid: bool,
+    priv approx: bool,
+    priv approx_hit: bool,
+    priv epoch: u64,
+    priv cfg_epoch: u64,
+    priv ni: u64,
+    priv nv: u64,
+    priv nb: u64,
+    priv ne: u64,
+}
+
+priv fn cs_ub_new() -> CsUseBlk {
+    CsUseBlk {
+        blk: [],
+        scratch: [],
+        valid: false,
+        approx: false,
+        approx_hit: false,
+        epoch: 0,
+        cfg_epoch: 0,
+        ni: 0,
+        nv: 0,
+        nb: 0,
+        ne: 0,
+    }
+}
+
+// Invalidates the cached use-block table while preserving any in-run
+// `approx_hit` so `cs_finish_run` still reports unconverged when an earlier
+// sub-pass skipped a rewrite due to conservative over-approximation.
+@inline(always)
+priv fn cs_ub_invalidate(mut ub: CsUseBlk) {
+    ub.valid = false
+    ub.approx = false
+}
+
+@inline(always)
+priv fn cs_ub_clear(mut ub: CsUseBlk) {
+    cs_ub_invalidate(mut ub)
+    ub.approx_hit = false
+}
+
+// Cached reachable block IDs holding `TrapIf` or `Assume`, plus the
+// absence and instruction-count/epoch stamp used to skip full-body scans.
+priv struct CsBodyBlks {
+    priv blks: Vec<u32>,
+    priv valid: bool,
+    priv absent: bool,
+    priv ni: u64,
+    priv epoch: u64,
+}
+
+priv fn cs_body_new() -> CsBodyBlks {
+    CsBodyBlks { blks: [], valid: false, absent: false, ni: 0, epoch: 0 }
+}
+
+@inline(always)
+priv fn cs_body_invalidate(mut body: CsBodyBlks) {
+    body.valid = false
+    body.absent = false
+}
+
+// Cached superset of reachable non-entry block IDs with params.
+priv struct CsParamBlks {
+    priv blks: Vec<u32>,
+    priv valid: bool,
+    priv unsorted: bool,
+}
+
+priv fn cs_params_new() -> CsParamBlks {
+    CsParamBlks { blks: [], valid: false, unsorted: false }
+}
+
+@inline(always)
+priv fn cs_params_invalidate(mut params: CsParamBlks) {
+    params.valid = false
+    params.unsorted = false
+}
+
+// Persistent per-function `cfg_simplify` metadata and cached candidate sets.
+// Stored directly on `AnalysisCache` (rather than `PassScratch`) so swapping
+// scratch instances across independently initialized caches can never leak
+// clean flags or candidate sets in a capability-free package.
+priv struct SimplifyCache {
+    priv ub: CsUseBlk,
+    priv body: CsBodyBlks,
+    priv params: CsParamBlks,
+    priv cands: CsCands,
+    priv gen: u64,
+    priv meta_valid: bool,
+    priv meta_stamp: FlowStamp,
+    priv meta_nv: u64,
+    priv dead_preds: bool,
+    priv merge_clean: bool,
+    priv clean_valid: bool,
+    priv clean_full: bool,
+    priv eo_clean: bool,
+    priv clean_epoch: u64,
+    priv clean_nv: u64,
+    priv clean_ni: u64,
+}
+
+priv fn simplify_cache_new() -> SimplifyCache {
+    SimplifyCache {
+        ub: cs_ub_new(),
+        body: cs_body_new(),
+        params: cs_params_new(),
+        cands: cs_cands_new(),
+        gen: 0,
+        meta_valid: false,
+        meta_stamp: flow_stamp_empty(),
+        meta_nv: 0,
+        dead_preds: false,
+        merge_clean: false,
+        clean_valid: false,
+        clean_full: false,
+        eo_clean: false,
+        clean_epoch: 0,
+        clean_nv: 0,
+        clean_ni: 0,
+    }
+}
+
+@inline(always)
+priv fn cs_cache_clear_clean(mut cc: SimplifyCache) {
+    cc.clean_valid = false
+    cc.clean_full = false
+}
+
+@inline(always)
+priv fn cs_cache_reset_topo(mut cc: SimplifyCache) {
+    cc.dead_preds = false
+    cc.merge_clean = false
+    cs_cache_clear_clean(mut cc)
+    cc.eo_clean = false
+}
+
+@inline(always)
+priv fn cs_sets_invalidate(mut body: CsBodyBlks, mut params: CsParamBlks, mut cands: CsCands, mut ub: CsUseBlk) {
+    cs_body_invalidate(mut body)
+    cs_params_invalidate(mut params)
+    cs_cands_invalidate(mut cands)
+    cs_ub_clear(mut ub)
+}
+
+priv fn cs_cache_invalidate(mut cc: SimplifyCache) {
+    cc.meta_valid = false
+    cs_cache_reset_topo(mut cc)
+    cs_sets_invalidate(mut cc.body, mut cc.params, mut cc.cands, mut cc.ub)
+}
+
+@inline(always)
+priv fn cs_cache_is_live(ac: AnalysisCache) -> bool {
+    ac.cs_valid && ac.cs_cache.gen == ac.gen
+}
+
+@inline(always)
+priv fn cs_cache_meta_matches(cc: SimplifyCache, f: backend.ir.Func) -> bool {
+    cc.meta_valid && flow_stamp_matches(cc.meta_stamp, f)
+}
+
 pub struct AnalysisCache {
     priv flow: backend.ir.FlowGraph,
     priv flow_valid: bool,
@@ -55,7 +277,7 @@ pub struct AnalysisCache {
     priv ai_ni: u64,
     priv gen: u64,
     priv cs_valid: bool,
-    priv cs_token: u64,
+    priv cs_cache: SimplifyCache,
     priv func_gen: u64,
     priv feat_mask: u32,
     priv feat_absent: u32,
@@ -86,7 +308,7 @@ pub fn AnalysisCache.new() -> AnalysisCache {
         ai_ni: 0,
         gen: 1,
         cs_valid: false,
-        cs_token: 0,
+        cs_cache: simplify_cache_new(),
         func_gen: 1,
         feat_mask: 0,
         feat_absent: 0,
@@ -117,6 +339,8 @@ pub fn AnalysisCache.invalidate_all(mut ac: AnalysisCache) {
 @overflow(wrap)
 pub fn AnalysisCache.reset_func(mut ac: AnalysisCache) {
     ac.invalidate_all()
+    cs_cache_invalidate(mut ac.cs_cache)
+    ac.cs_cache.meta_stamp = flow_stamp_empty()
     ac.func_gen += 1
     if ac.func_gen == 0 { ac.func_gen = 1 }
     ac.flow_stamp = flow_stamp_empty()
@@ -150,6 +374,9 @@ pub fn AnalysisCache.invalidate_flow(mut ac: AnalysisCache) {
     ac.flow_valid = false
     ac.dt_valid = false
     ac.li_valid = false
+    ac.cs_cache.meta_valid = false
+    ac.cs_cache.clean_valid = false
+    ac.cs_cache.clean_full = false
 }
 
 @inline(always)
@@ -243,12 +470,6 @@ pub fn AnalysisCache.mark_feat_absent(mut ac: AnalysisCache, bits: u32) {
 pub fn AnalysisCache.clear_feat_absent(mut ac: AnalysisCache, bits: u32) {
     let all: u32 = 0xFFFF_FFFF
     ac.feat_absent = ac.feat_absent & (all ^ bits)
-}
-
-@inline(always)
-pub fn AnalysisCache.stamp_cs(mut ac: AnalysisCache, token: u64) {
-    ac.cs_token = token
-    ac.cs_valid = true
 }
 
 /// Installs the frozen whole-module `RoParamBound` snapshot for a function stage.
@@ -414,6 +635,9 @@ pub fn AnalysisCache.rebuild_flow(mut ac: AnalysisCache, f: backend.ir.Func) {
     ac.ai_valid = false
     ac.ai_base_ready = false
     ac.ai.invalidate_positions()
+    ac.cs_cache.meta_valid = false
+    ac.cs_cache.clean_valid = false
+    ac.cs_cache.clean_full = false
 }
 
 pub fn AnalysisCache.ensure_flow(mut ac: AnalysisCache, f: backend.ir.Func) {

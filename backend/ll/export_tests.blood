@@ -3714,10 +3714,25 @@ test "export rejects extern_weak definitions and preserves extern_weak declarati
     let out = export_module(md)?
     assert std.text.contains(out, "declare extern_weak void @fw_plain()\n")
     assert std.text.contains(out, "declare extern_weak void @fw_dso()\n")
-    assert std.text.contains(out, "declare extern_weak void @fw_hid()\n")
+    assert std.text.contains(out, "declare extern_weak hidden void @fw_hid()\n")
     assert std.text.contains(out, "@gw_plain = extern_weak unnamed_addr global i8, align 4\n")
     assert std.text.contains(out, "@gw_dso = extern_weak unnamed_addr global i8, align 4\n")
-    assert std.text.contains(out, "@gw_hid = extern_weak unnamed_addr global i8, align 4\n")
+    assert std.text.contains(out, "@gw_hid = extern_weak hidden unnamed_addr global i8, align 4\n")
+    assert !std.text.contains(out, "dso_local")
+
+    let .Ok(m2) = try import_module(out, "t_ew_decls_rt") else {
+        assert false
+        return
+    }
+    assert (try backend.ir.verify_module(m2)) is .Ok(_)
+    let .Some(fw_plain2) = m2.find_func("fw_plain") else { assert false; return }
+    let .Some(fw_hid2) = m2.find_func("fw_hid") else { assert false; return }
+    let .Some(gw_plain2) = m2.find_global("gw_plain") else { assert false; return }
+    let .Some(gw_hid2) = m2.find_global("gw_hid") else { assert false; return }
+    assert m2.funcs[fw_plain2.idx()].linkage == .ExternWeak && (m2.funcs[fw_plain2.idx()].attrs & backend.ir.FATTR_HIDDEN) == 0
+    assert m2.funcs[fw_hid2.idx()].linkage == .ExternWeak && (m2.funcs[fw_hid2.idx()].attrs & backend.ir.FATTR_HIDDEN) != 0
+    assert m2.globals[gw_plain2.idx()].linkage == .ExternWeak && !m2.globals[gw_plain2.idx()].hidden
+    assert m2.globals[gw_hid2.idx()].linkage == .ExternWeak && m2.globals[gw_hid2.idx()].hidden
 }
 
 test "export checks colliding imports lazily without scanning unrelated signatures" {

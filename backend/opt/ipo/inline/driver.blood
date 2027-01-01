@@ -295,7 +295,7 @@ priv fn inl_run_cleanup_passes(m: backend.ir.Module, mut caller: backend.ir.Func
         cs_sync(mut st.cs, mut st.ac)
     }
     let ep_before = caller.cfg_epoch
-    let ic_out = run_instcombine_cached(m, mut caller, false, st.ac, mut st.ic)
+    let ic_out = run_instcombine_cached(m, mut caller, false, mut st.ac, mut st.ic)
     if ic_out.changed {
         any = true
         if caller.cfg_epoch != ep_before { st.ac.invalidate_all() } else { st.ac.invalidate_values() }
@@ -1737,6 +1737,8 @@ priv fn prune_dead_funcs(mut m: backend.ir.Module) -> bool {
                 m.funcs[i].body = .None
             }
             m.funcs[i].linkage = .AvailableExternally
+            m.funcs[i].section = .None
+            m.funcs[i].comdat = .None
             changed = true
         }
     }

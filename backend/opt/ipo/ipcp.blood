@@ -7,6 +7,12 @@ priv const LTO_SPEC_MAX_INSTS: u64 = 300
 priv const LTO_SPEC_MAX_DISTINCT: u64 = 4
 priv const LTO_SPEC_MAX_CLONES: u64 = 4
 
+/// Return whether IPCP runs at `level` in the default pipeline and ThinLTO.
+@inline(always)
+priv fn ipcp_level_enabled(level: Level) -> bool {
+    level != .O0 && level != .O1
+}
+
 @derive(Copy, Eq)
 priv enum IpcpConstKind {
     Unseen,

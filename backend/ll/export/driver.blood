@@ -136,7 +136,7 @@ priv struct SymbolVisibility {
 }
 
 priv fn lle_vis_to(mut out: std.bytes.Bytes, l: backend.ir.Linkage, vis: SymbolVisibility) {
-    if vis.dso_local { out.push_str("dso_local ") }
+    if vis.dso_local && l != .ExternWeak { out.push_str("dso_local ") }
     if vis.hidden && !l.is_local() { out.push_str("hidden ") }
 }
 
@@ -163,11 +163,8 @@ priv fn lle_linkage_to(mut out: std.bytes.Bytes, l: backend.ir.Linkage, vis: Sym
 }
 
 priv fn lle_decl_linkage_to(mut out: std.bytes.Bytes, l: backend.ir.Linkage, vis: SymbolVisibility) {
-    if l == .ExternWeak {
-        out.push_str("extern_weak ")
-    } else {
-        lle_vis_to(mut out, l, vis)
-    }
+    if l == .ExternWeak { out.push_str("extern_weak ") }
+    lle_vis_to(mut out, l, vis)
 }
 
 priv fn lle_typed_param_attr(mut out: std.bytes.Bytes, prefix: str, size: u32) {
@@ -1015,8 +1012,8 @@ priv fn lle_emit_global(m: backend.ir.Module, gi: u64, mut out: std.bytes.Bytes)
             out.push_str("extern_weak ")
         } else {
             out.push_str("external ")
-            lle_vis_to(mut out, lk, vis)
         }
+        lle_vis_to(mut out, lk, vis)
     } else {
         lle_linkage_to(mut out, lk, vis, m.globals[gi].name)?
     }

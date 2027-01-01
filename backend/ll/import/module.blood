@@ -776,7 +776,7 @@ priv fn lli_register_global(mut ctx: ImportState, mut m: backend.ir.Module, star
     let name_tok = lli_take_tok(mut ctx.lex, .Global, "global name")?
     let name = lli_decode_str(ctx.lex, name_tok, start, "global name")?
     lli_expect(mut ctx.lex, .Eq, "'='")?
-    let lv = lli_parse_linkage_vis(mut ctx.lex)
+    let lv = lli_parse_linkage_vis(mut ctx.lex)?
     let link0 = lv.linkage
     let hidden = lv.hidden
     let is_tls = false
@@ -832,6 +832,9 @@ priv fn lli_register_global(mut ctx: ImportState, mut m: backend.ir.Module, star
             if name == "llvm.global_ctors" { ctor_inits.push(item) } else { dtor_inits.push(item) }
         }
         return
+    }
+    if lv.appending {
+        fail lli_unsup(ctx.lex, "unsupported linkage 'appending'")
     }
     let tid = lli_parse_ty(mut ctx)?
     let has_init = lli_kind(ctx.lex, 0) != .Comma && !lli_is_toplevel_start(ctx.lex, 0)
@@ -1095,7 +1098,10 @@ priv fn lli_register_func(
     ctx.lex.pos = pf.start
     ctx.lex.pos += 1 // 'define' or 'declare'
     lli_skip_meta_attachments(mut ctx.lex)?
-    let lv = lli_parse_linkage_vis(mut ctx.lex)
+    let lv = lli_parse_linkage_vis(mut ctx.lex)?
+    if lv.appending {
+        fail lli_unsup(ctx.lex, "unsupported linkage 'appending' on function")
+    }
     let link0 = lv.linkage
     let hidden = lv.hidden
     let (cc, cc_attrs) = lli_parse_cconv(mut ctx)?

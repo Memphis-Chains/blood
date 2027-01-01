@@ -1,8 +1,26 @@
 namespace backend.opt
 
+priv const GT_SEED_ATTR_BITS: u64 = OLIB_SEED_ATTR_CLEAN | OLIB_SEED_CSE_RAN | OLIB_SEED_MEMCPY_RAN | OLIB_SEED_IC_CLEAN
+
+priv fn gt_prod_mask(prod_bit: u64) -> u64 {
+    if prod_bit == 0 { return 0 }
+    let out: u64 = 0
+    for t in 0..FUNC_PASS_COUNT {
+        let p = PASS_ORDER[t]
+        if (olib_pass_info(p).produces & prod_bit) != 0 {
+            out = out | olib_pass_bit(p)
+        }
+    }
+    out
+}
+
+priv fn gt_role_producers(role: PipeRole) -> u64 {
+    gt_prod_mask(olib_role_prod_bit(role))
+}
+
 @budget(max_heap_allocs: 0)
 priv fn gt_check_mask_role(mut st: FuncPipeState, role: PipeRole, dst: Pass, needs_prior_run: bool) -> bool {
-    let mask = olib_role_producers(role)
+    let mask = gt_role_producers(role)
     if mask == 0 { return false }
     if (mask & olib_pass_bit(dst)) != 0 { return false }
 
@@ -59,7 +77,7 @@ priv fn gt_check_ic_coverage(steps: [PipeStep], allowed_uncovered: u64) -> bool 
             let r = steps[j].role
             if r == .Normal { break true }
             if r == .PostRunrollIc && j == i + 1 && p == .LoopRunroll { break true }
-            if (olib_role_producers(r) & bit) != 0 { break true }
+            if (gt_role_producers(r) & bit) != 0 { break true }
         } else {
             false
         }
@@ -112,7 +130,7 @@ test "LateTailIc triggers on every loop, vector, and epilogue producer" {
         fps_mark_run(mut st, .InstCombine, false)
         assert olib_pipe_role_skip(st, .LateTailIc)
     }
-    assert olib_role_producers(.LateTailIc) == expected_mask
+    assert gt_role_producers(.LateTailIc) == expected_mask
 
     let unrelated: Vec<Pass> = [
         .Licm, .Dse, .Dce, .StripAssume, .FmaContract,
@@ -219,8 +237,8 @@ test "olib_pipe_role_skip covers flag, early-clean, and compound role gates" {
     assert !olib_pipe_role_skip(st, .PostLoopSroa)
 
     // MidLoopCse and PostLoopCse with early_cse_clean (no prior Cse run).
-    let early_cse_mask = olib_early_cse_producers()
-    let post_cse_mask = olib_role_producers(.PostLoopCse)
+    let early_cse_mask = gt_prod_mask(OLIB_PROD_EARLY_CSE)
+    let post_cse_mask = gt_role_producers(.PostLoopCse)
     fps_reset(mut st, 0, false)
     st.early_cse_clean = true
     assert olib_pipe_role_skip(st, .MidLoopCse)
@@ -378,24 +396,24 @@ test "olib_pipe_skip_after_prev uses shared role and rerun producer masks" {
 }
 
 test "role producer masks stay consistent with schedules across every Level" {
-    let late_ic = olib_role_producers(.LateTailIc)
-    let post_loop_ic = olib_role_producers(.PostLoopIc)
-    let post_loop_mid_ic = olib_role_producers(.PostLoopMidIc)
+    let late_ic = gt_role_producers(.LateTailIc)
+    let post_loop_ic = gt_role_producers(.PostLoopIc)
+    let post_loop_mid_ic = gt_role_producers(.PostLoopMidIc)
     assert (late_ic & post_loop_ic) == post_loop_ic
     assert (late_ic & post_loop_mid_ic) == post_loop_mid_ic
 
     // MidLoopCse is dropped at -O1 and may be skipped via early_cse_clean;
     // PostLoopCse + early_cse_producers must cover all of its producers.
-    let mid_cse = olib_role_producers(.MidLoopCse)
-    let all_post_cse = olib_early_cse_producers() | olib_role_producers(.PostLoopCse)
+    let mid_cse = gt_role_producers(.MidLoopCse)
+    let all_post_cse = gt_prod_mask(OLIB_PROD_EARLY_CSE) | gt_role_producers(.PostLoopCse)
     assert (all_post_cse & mid_cse) == mid_cse
 
-    let pre_runroll = olib_role_producers(.PreRunrollSimplify)
-    let post_lsr = olib_role_producers(.PostLsrSimplify)
+    let pre_runroll = gt_role_producers(.PreRunrollSimplify)
+    let post_lsr = gt_role_producers(.PostLsrSimplify)
     assert (post_lsr & pre_runroll) == pre_runroll
 
-    let pre_vec_prove = olib_role_producers(.PreVecProve)
-    let late_prove = olib_role_producers(.LateProve)
+    let pre_vec_prove = gt_role_producers(.PreVecProve)
+    let late_prove = gt_role_producers(.LateProve)
     assert (late_prove & pre_vec_prove) == pre_vec_prove
 
     // Every producer bit must refer to a function pass (`0..FUNC_PASS_COUNT`).
@@ -423,7 +441,7 @@ test "role producer masks stay consistent with schedules across every Level" {
         assert gt_check_ic_coverage(acyclic.view_of(), body_exempt)
         assert gt_check_ic_coverage(cold.view_of(), cold_exempt)
         for si in 0..body.len() {
-            let m = olib_role_producers(body[si].role)
+            let m = gt_role_producers(body[si].role)
             assert (m & (0xFFFF_FFFF_FFFF_FFFF ^ func_mask)) == 0
         }
     }
@@ -491,7 +509,7 @@ priv fn gt_run_post_early_entry(mut m: backend.ir.Module, attr_state: EarlyAttrS
     assert (early[fi].done & want_seed) == want_seed
     let d = ModuleDriver.new_post_early(m, mut early, has_dfa, attr_state, options)?
     let untouched_kept = (early[fi].done & OLIB_SEED_UNTOUCHED) != 0
-    let attr_bits_after = early[fi].done & OLIB_SEED_ATTR_BITS
+    let attr_bits_after = early[fi].done & GT_SEED_ATTR_BITS
     m.ensure_tbaa_index()
     let out = GtPostEarlyEntry {
         saw_fnattr1: false,
@@ -1078,7 +1096,8 @@ b3():
     ps.sync_cs(mut ac)
     let dirty = CsDirty { flow: false, ub: true }
     cs_ensure_graph(mut ac, mut ps.cs, f, mut dirty)
-    assert cs_is_synced(ps.cs, ac) && cs_meta_stamp_matches(ps.cs, f)
+    cs_checkin(mut ps.cs, mut ac)
+    assert cs_cache_is_live(ac) && cs_cache_meta_matches(ac.cs_cache, f)
     assert (ac.flow.term_mask & backend.ir.FLOW_HAS_NONENTRY_PARAMS) == 0
     assert (try ac.verify_fresh(m, f, "cfg_simplify")) is .Ok(_)
 
@@ -1096,9 +1115,9 @@ b3():
     out.same_cfg = false
     olib_cache_after_pass(mut ac, .Sroa, out, f)
     olib_apply_flow_keep(mut ac, mut ps, f, FlowKeep { kind: .RestampParams, dt: false, li: false }, true)
-    assert ac.flow_valid && cs_is_synced(ps.cs, ac) && cs_meta_stamp_matches(ps.cs, f)
+    assert ac.flow_valid && cs_cache_is_live(ac) && cs_cache_meta_matches(ac.cs_cache, f)
     assert (ac.flow.term_mask & backend.ir.FLOW_HAS_NONENTRY_PARAMS) != 0
-    assert ps.cs.meta_nv == f.val_ty.len()
+    assert ac.cs_cache.meta_nv == f.val_ty.len()
     assert (try ac.verify_fresh(m, f, "sroa")) is .Ok(_)
 
     ac.clear_flow_terms(backend.ir.FLOW_HAS_NONENTRY_PARAMS)
@@ -1125,6 +1144,7 @@ b3():
     dps.sync_cs(mut dac)
     let ddirty = CsDirty { flow: false, ub: true }
     cs_ensure_graph(mut dac, mut dps.cs, df, mut ddirty)
+    cs_checkin(mut dps.cs, mut dac)
     assert (dac.flow.term_mask & backend.ir.FLOW_HAS_NONENTRY_PARAMS) == 0
     let options = Options.for_level(.O2)
     options.verify_gates = true
@@ -1288,7 +1308,8 @@ b4():
     ps.sync_cs(mut ac)
     let dirty = CsDirty { flow: false, ub: true }
     cs_ensure_graph(mut ac, mut ps.cs, f, mut dirty)
-    assert cs_is_synced(ps.cs, ac) && cs_meta_stamp_matches(ps.cs, f)
+    cs_checkin(mut ps.cs, mut ac)
+    assert cs_cache_is_live(ac) && cs_cache_meta_matches(ac.cs_cache, f)
     let want_terms = backend.ir.FLOW_HAS_JUMP | backend.ir.FLOW_HAS_BRIF | backend.ir.FLOW_HAS_SWITCH | backend.ir.FLOW_HAS_NONENTRY_RET
     assert (ac.flow.term_mask & want_terms) == want_terms
     assert (try ac.verify_fresh(m, f, "cfg_simplify")) is .Ok(_)
@@ -1603,7 +1624,7 @@ priv enum GtSchedKind {
 }
 
 // Exhaustive classification (no wildcard) so every new PipeRole must declare
-// whether it is gated by a non-empty `olib_role_producers` bitmask.
+// whether it is gated by a non-empty `gt_role_producers` bitmask.
 priv fn gt_role_uses_producer_mask(role: PipeRole) -> bool {
     match role {
         .PostMemcpySroa | .PostIdiomMemcpy | .PostRotateProve | .PostRotateIc |
@@ -1650,7 +1671,7 @@ priv fn gt_check_schedule_contract(steps: [PipeStep], kind: GtSchedKind, require
         if cur.smode != .Light { assert p == .CfgSimplify }
         if kind == .Acyclic { assert !olib_is_loop_pass(p) }
 
-        let mask = olib_role_producers(cur.role)
+        let mask = gt_role_producers(cur.role)
         if gt_role_uses_producer_mask(cur.role) {
             assert mask != 0
             gt_check_producers_invalidate(mask, p, func_mask)
@@ -1728,7 +1749,8 @@ test "all olib_*_steps schedules satisfy PassInfo and producer invalidation cont
     }
 
     // Non-role and side-flag producer triggers must also clear dst in clean_keep.
-    gt_check_producers_invalidate(olib_early_cse_producers(), .Cse, func_mask)
+    gt_check_producers_invalidate(gt_prod_mask(OLIB_PROD_EARLY_CSE), .Cse, func_mask)
+    gt_check_producers_invalidate(gt_prod_mask(OLIB_PROD_SCCP_FLOW), .CfgSimplify, func_mask)
     gt_check_producers_invalidate(olib_pass_bit(.Prove) | olib_pass_bit(.CfgSimplify), .Dse, func_mask)
     gt_check_producers_invalidate(olib_pass_bit(.Prove), .Licm, func_mask)
     gt_check_producers_invalidate(olib_pass_bit(.Prove), .LoopIdiom, func_mask)
@@ -1783,5 +1805,170 @@ test "all olib_*_steps schedules satisfy PassInfo and producer invalidation cont
             gt_check_schedule_contract(tail.view_of(), .Acyclic, require_seen)
             gt_check_schedule_contract(full.view_of(), .WithLoops, require_seen)
         }
+    }
+}
+
+test "PassInfo owns exact producer, rerun, attr-drop, and seed masks" {
+    assert std.mem.size_of<PassInfo>() <= 64
+    assert OLIB_PROD_COUNT == 30
+    assert OLIB_PROD_COUNT <= 64
+
+    let one: u64 = 1
+    let all: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let func_mask: u64 = (one << FUNC_PASS_COUNT) - 1
+    let prod_all: u64 = (one << OLIB_PROD_COUNT) - 1
+    let drop_all: u16 = PASS_DROP_SELF_MEM | PASS_DROP_CALLEE | PASS_DROP_POST_EARLY
+
+    let seen_seeds: u64 = 0
+    for t in 0..PASS_COUNT {
+        let .Some(p) = Pass.decode(t.to_u8()) else {
+            assert false
+            return
+        }
+        let info = olib_pass_info(p)
+        assert (info.produces & (all ^ prod_all)) == 0
+        assert (info.rerun_producers & (all ^ func_mask)) == 0
+        assert (info.rerun_producers & olib_pass_bit(p)) == 0
+
+        let want_rr: u64 = match p {
+            .LoopRotate => olib_pass_bit(.Prove),
+            .LoopIdiom => olib_pass_bit(.Prove) | olib_pass_bit(.Licm) | olib_pass_bit(.LoopUnswitch) | olib_pass_bit(.LoopUnroll),
+            .LoopUnroll => olib_pass_bit(.IvSimplify) | olib_pass_bit(.Sroa) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.Prove),
+            _ => 0,
+        }
+        assert info.rerun_producers == want_rr
+        assert olib_pass_rerun_producers(p) == want_rr
+
+        let want_seed: u64 = match p {
+            .Cse => OLIB_SEED_CSE_RAN,
+            .MemcpyOpt => OLIB_SEED_MEMCPY_RAN,
+            .InstCombine => OLIB_SEED_IC_CLEAN,
+            _ => 0,
+        }
+        assert info.seed_bit == want_seed
+        if info.seed_bit != 0 {
+            assert (info.seed_bit & (info.seed_bit - 1)) == 0
+            assert (info.seed_bit & GT_SEED_ATTR_BITS) == info.seed_bit
+            assert (info.seed_bit & (OLIB_SEED_ATTR_CLEAN | OLIB_SEED_UNTOUCHED | OLIB_SEED_PASS_MASK)) == 0
+            assert (seen_seeds & info.seed_bit) == 0
+            seen_seeds = seen_seeds | info.seed_bit
+        }
+
+        let got_drop = info.props & drop_all
+        let want_drop: u16 = match p {
+            .Cse | .MemcpyOpt => PASS_DROP_SELF_MEM | PASS_DROP_CALLEE | PASS_DROP_POST_EARLY,
+            .Dce => PASS_DROP_CALLEE | PASS_DROP_POST_EARLY,
+            .InstCombine | .Prove => PASS_DROP_POST_EARLY,
+            _ => 0,
+        }
+        assert got_drop == want_drop
+        if (got_drop & PASS_DROP_SELF_MEM) != 0 { assert (got_drop & PASS_DROP_CALLEE) != 0 }
+        if (got_drop & PASS_DROP_CALLEE) != 0 { assert (got_drop & PASS_DROP_POST_EARLY) != 0 }
+
+        if p.is_module() {
+            assert info.produces == 0
+            assert info.rerun_producers == 0
+            assert info.seed_bit == 0
+            assert got_drop == 0
+        }
+    }
+    assert (OLIB_SEED_ATTR_CLEAN | seen_seeds) == GT_SEED_ATTR_BITS
+
+    // Precomputed attr-drop table matches olib_attr_dirty_drop_mask for every kind.
+    let drops = olib_build_attr_drop_masks()
+    let kinds: [AttrDirtyKind; 4] = [.SelfOther, .SelfMemory, .Callee, .PostEarly]
+    for i in 0..kinds.len() {
+        assert drops[olib_attr_dirty_idx(kinds[i])] == olib_attr_dirty_drop_mask(kinds[i])
+    }
+
+    // FuncPipeState caches the exact transposed PassInfo.produces table across resets.
+    let st = fps_new()
+    assert st.prod_masks.len() == OLIB_PROD_COUNT
+    fps_mark_run(mut st, .Sroa, true)
+    fps_reset(mut st, 0, false)
+    for c in 0..OLIB_PROD_COUNT {
+        assert st.prod_masks[c] == gt_prod_mask(one << c)
+    }
+
+    // Every PipeRole maps to either 0 or a unique single bit in 0..OLIB_PROD_COUNT,
+    // disjoint from the non-role channels, and all 30 channel bits are covered.
+    let all_roles: Vec<PipeRole> = [
+        .Normal, .EarlyCse, .EarlyCompact, .LateEntrySimplify, .LateEntrySroa,
+        .LateEntryMemcpy, .LateEntryIc, .PostMemcpySroa, .PostProveMemcmp,
+        .PostIdiomMemcpy, .TinyProve, .PostRotateProve, .PostRotateIc,
+        .MidLoopSroa, .PostUnrollSimplify, .PostUnrollIdiom, .PostUnrollSroa,
+        .PostLoopMidIc, .MidLoopCse, .MidLoopLicm, .PreVecProve, .PreVecIfConv,
+        .PreVecSimplify, .PreVecIc, .PreVecLicm, .PostVecSroa, .PostVecCombine,
+        .PostVecLicm, .PreRunrollSimplify, .PostRunrollIc, .PostLsrSimplify,
+        .PostLoopSroa, .PostLoopIc, .PostLoopCse, .PostThreadSimplify,
+        .PostThreadCse, .LateProve, .LateProveSimplify, .LateProveLicm,
+        .LateProveIdiom, .LateTailIc, .LateMemcpy, .LateDse, .SwitchEntrySimplify,
+    ]
+    let seen_chans: u64 = OLIB_PROD_EARLY_CSE | OLIB_PROD_SCCP_FLOW
+    assert (OLIB_PROD_EARLY_CSE & OLIB_PROD_SCCP_FLOW) == 0
+    for i in 0..all_roles.len() {
+        let r = all_roles[i]
+        let pb = olib_role_prod_bit(r)
+        if gt_role_uses_producer_mask(r) {
+            assert pb != 0 && (pb & (pb - 1)) == 0
+            assert (pb & (all ^ prod_all)) == 0
+            assert (seen_chans & pb) == 0
+            seen_chans = seen_chans | pb
+            assert st.prod_masks[std.u64.trailing_zeros(pb)] == gt_role_producers(r)
+        } else {
+            assert pb == 0
+            assert gt_role_producers(r) == 0
+        }
+    }
+    assert seen_chans == prod_all
+
+    // Exact derived producer masks for every gated PipeRole and non-role channel.
+    assert gt_role_producers(.PostMemcpySroa) == (olib_pass_bit(.MemcpyOpt) | olib_pass_bit(.InlineMemcmp))
+    assert gt_role_producers(.PostIdiomMemcpy) == (olib_pass_bit(.LoopIdiom))
+    assert gt_role_producers(.PostRotateProve) == (olib_pass_bit(.LoopRotate) | olib_pass_bit(.LoopIdiom))
+    assert gt_role_producers(.PostRotateIc) == (olib_pass_bit(.Prove) | olib_pass_bit(.LoopRotate) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.MemcpyOpt) | olib_pass_bit(.InlineMemcmp) | olib_pass_bit(.Sccp) | olib_pass_bit(.Slp) | olib_pass_bit(.VecCombine))
+    assert gt_role_producers(.MidLoopSroa) == (olib_pass_bit(.MemcpyOpt) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.InlineMemcmp) | olib_pass_bit(.LoopUnswitch))
+    assert gt_role_producers(.PostUnrollSimplify) == (olib_pass_bit(.LoopUnroll) | olib_pass_bit(.Sroa))
+    assert gt_role_producers(.PostUnrollIdiom) == (olib_pass_bit(.LoopUnroll))
+    assert gt_role_producers(.PostUnrollSroa) == (olib_pass_bit(.LoopUnroll) | olib_pass_bit(.LoopIdiom))
+    assert gt_role_producers(.PostLoopMidIc) == (olib_pass_bit(.LoopUnswitch) | olib_pass_bit(.Sroa) | olib_pass_bit(.LoopUnroll) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.IvSimplify) | olib_pass_bit(.VecCombine))
+    assert gt_role_producers(.MidLoopCse) == (olib_pass_bit(.LoopRotate) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.LoopUnswitch) | olib_pass_bit(.LoopUnroll) | olib_pass_bit(.IvSimplify) | olib_pass_bit(.Sroa))
+    assert gt_role_producers(.MidLoopLicm) == (olib_pass_bit(.Cse) | olib_pass_bit(.IvSimplify) | olib_pass_bit(.LoopUnroll) | olib_pass_bit(.LoopUnswitch) | olib_pass_bit(.InstCombine) | olib_pass_bit(.Sroa))
+    assert gt_role_producers(.PreVecProve) == (olib_pass_bit(.IvSimplify) | olib_pass_bit(.LoopUnroll))
+    assert gt_role_producers(.PreVecSimplify) == (olib_pass_bit(.LoopUnroll))
+    assert gt_role_producers(.PreVecIc) == (olib_pass_bit(.IfConv))
+    assert gt_role_producers(.PostVecSroa) == (olib_pass_bit(.LoopUnroll))
+    assert gt_role_producers(.PostVecCombine) == (olib_pass_bit(.Cse) | olib_pass_bit(.InstCombine) | olib_pass_bit(.LoopUnroll) | olib_pass_bit(.Sroa) | olib_pass_bit(.Slp) | olib_pass_bit(.MemcpyOpt) | olib_pass_bit(.LoopVectorize))
+    assert gt_role_producers(.PostVecLicm) == (olib_pass_bit(.LoopVectorize) | olib_pass_bit(.Slp) | olib_pass_bit(.VecCombine))
+    assert gt_role_producers(.PreRunrollSimplify) == (olib_pass_bit(.LoopVectorize) | olib_pass_bit(.LoopUnroll) | olib_pass_bit(.IfConv) | olib_pass_bit(.Prove))
+    assert gt_role_producers(.PostLsrSimplify) == (olib_pass_bit(.LoopVectorize) | olib_pass_bit(.LoopUnroll) | olib_pass_bit(.IfConv) | olib_pass_bit(.LoopRunroll) | olib_pass_bit(.Prove))
+    assert gt_role_producers(.PostLoopSroa) == (olib_pass_bit(.LoopVectorize) | olib_pass_bit(.Slp) | olib_pass_bit(.VecCombine) | olib_pass_bit(.LoopRunroll) | olib_pass_bit(.LoopUnroll))
+    assert gt_role_producers(.PostLoopIc) == (olib_pass_bit(.LoopVectorize) | olib_pass_bit(.Slp) | olib_pass_bit(.VecCombine) | olib_pass_bit(.LoopRunroll) | olib_pass_bit(.LoopUnroll) | olib_pass_bit(.Lsr) | olib_pass_bit(.Sroa) | olib_pass_bit(.IfConv) | olib_pass_bit(.Prove))
+    assert gt_role_producers(.PostLoopCse) == (olib_pass_bit(.LoopVectorize) | olib_pass_bit(.Slp) | olib_pass_bit(.VecCombine) | olib_pass_bit(.LoopUnroll) | olib_pass_bit(.LoopRunroll) | olib_pass_bit(.Lsr) | olib_pass_bit(.IfConv) | olib_pass_bit(.Sroa) | olib_pass_bit(.MulDiv) | olib_pass_bit(.InstCombine) | olib_pass_bit(.Prove) | olib_pass_bit(.Licm))
+    assert gt_role_producers(.PostThreadSimplify) == (olib_pass_bit(.JumpThread) | olib_pass_bit(.IfConv))
+    assert gt_role_producers(.PostThreadCse) == (olib_pass_bit(.JumpThread))
+    assert gt_role_producers(.LateProve) == (olib_pass_bit(.JumpThread) | olib_pass_bit(.IfConv) | olib_pass_bit(.LoopUnroll) | olib_pass_bit(.LoopRunroll) | olib_pass_bit(.LoopUnswitch) | olib_pass_bit(.LoopVectorize) | olib_pass_bit(.IvSimplify) | olib_pass_bit(.Sroa))
+    assert gt_role_producers(.LateTailIc) == (olib_pass_bit(.LoopVectorize) | olib_pass_bit(.Slp) | olib_pass_bit(.VecCombine) | olib_pass_bit(.LoopRunroll) | olib_pass_bit(.LoopUnroll) | olib_pass_bit(.Lsr) | olib_pass_bit(.Sroa) | olib_pass_bit(.IfConv) | olib_pass_bit(.Prove) | olib_pass_bit(.LoopUnswitch) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.IvSimplify) | olib_pass_bit(.MulDiv) | olib_pass_bit(.Cse) | olib_pass_bit(.JumpThread) | olib_pass_bit(.InlineMemcmp) | olib_pass_bit(.CfgSimplify))
+    assert gt_role_producers(.LateMemcpy) == (olib_pass_bit(.Sccp) | olib_pass_bit(.Prove) | olib_pass_bit(.CfgSimplify) | olib_pass_bit(.JumpThread) | olib_pass_bit(.IfConv) | olib_pass_bit(.Dse) | olib_pass_bit(.InstCombine) | olib_pass_bit(.Sroa) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.LoopUnroll))
+    assert gt_role_producers(.LateDse) == (olib_pass_bit(.MemcpyOpt) | olib_pass_bit(.JumpThread) | olib_pass_bit(.InlineMemcmp) | olib_pass_bit(.LoopIdiom))
+    assert gt_prod_mask(OLIB_PROD_EARLY_CSE) == (olib_pass_bit(.Sccp) | olib_pass_bit(.MemcpyOpt) | olib_pass_bit(.InlineMemcmp) | olib_pass_bit(.LoopRotate) | olib_pass_bit(.LoopIdiom) | olib_pass_bit(.LoopUnswitch) | olib_pass_bit(.IvSimplify))
+    assert gt_prod_mask(OLIB_PROD_SCCP_FLOW) == (olib_pass_bit(.InstCombine) | olib_pass_bit(.Sroa) | olib_pass_bit(.InlineMemcmp))
+
+    // olib_pipe_skip_after_prev uses OLIB_PROD_SCCP_FLOW after unchanged Sccp.
+    let cs_step = PipeStep { pass: .CfgSimplify, role: .Normal, smode: .Light }
+    let sccp_mask = gt_prod_mask(OLIB_PROD_SCCP_FLOW)
+    for t in 0..FUNC_PASS_COUNT {
+        let .Some(p) = Pass.decode(t.to_u8()) else {
+            assert false
+            return
+        }
+        if p == .CfgSimplify { continue }
+        fps_reset(mut st, 0, false)
+        fps_mark_run(mut st, .CfgSimplify, false)
+        fps_mark_run(mut st, p, true)
+        st.flow_dirty = .Branches
+        st.prev_changed = false
+        let want_skip = (sccp_mask & olib_pass_bit(p)) == 0
+        assert olib_pipe_skip_after_prev(st, .Sccp, cs_step, 4, .O2) == want_skip
     }
 }

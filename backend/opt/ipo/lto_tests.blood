@@ -4916,6 +4916,7 @@ test "lto global dce discards unreferenced linkonce and keeps live, retained, an
     lto_t_def_const(mut m, lo_sole_fn, "lo_sole_fn", s, .I64, 4)
     lto_t_def_const(mut m, lo_grp_fn, "lo_grp_fn", s, .I64, 5)
     lto_t_def_const(mut m, wk_dead_fn, "wk_dead_fn", s, .I64, 6)
+    m.funcs[lo_sole_fn.idx()].section = .Some(".text.sole_f")
     m.funcs[lo_sole_fn.idx()].comdat = .Some("sole_f")
     m.funcs[lo_grp_fn.idx()].comdat = .Some("shared_grp")
 
@@ -4925,6 +4926,7 @@ test "lto global dce discards unreferenced linkonce and keeps live, retained, an
     let lo_ret_g = lto_t_add_global(mut m, "lo_ret_g", .LinkOnce, 4, true, [3, 0, 0, 0])
     m.globals[lo_ret_g.idx()].retained = true
     let lo_sole_g = lto_t_add_global(mut m, "lo_sole_g", .LinkOnce, 4, true, [4, 0, 0, 0])
+    m.globals[lo_sole_g.idx()].section = .Some(".blood_blame")
     m.globals[lo_sole_g.idx()].comdat = .Some("sole_g")
     let lo_grp_g = lto_t_add_global(mut m, "lo_grp_g", .LinkOnce, 4, true, [5, 0, 0, 0])
     m.globals[lo_grp_g.idx()].comdat = .Some("shared_grp")
@@ -4945,6 +4947,9 @@ test "lto global dce discards unreferenced linkonce and keeps live, retained, an
     assert m.funcs[lo_dead_fn.idx()].body is .None
     assert m.funcs[lo_dead_fn.idx()].linkage == .AvailableExternally
     assert m.funcs[lo_sole_fn.idx()].body is .None
+    assert m.funcs[lo_sole_fn.idx()].section is .None
+    assert m.funcs[lo_sole_fn.idx()].comdat is .None
+    assert m.funcs[lo_grp_fn.idx()].comdat is .Some(_)
     assert m.funcs[lo_live_fn.idx()].body is .Some(_)
     assert m.funcs[lo_live_fn.idx()].linkage == .LinkOnce
     assert m.funcs[lo_ret_fn.idx()].body is .Some(_)
@@ -4953,11 +4958,28 @@ test "lto global dce discards unreferenced linkonce and keeps live, retained, an
     assert !lto_t_has_init(m, lo_dead_g)
     assert m.globals[lo_dead_g.idx()].linkage == .AvailableExternally
     assert !lto_t_has_init(m, lo_sole_g)
+    assert m.globals[lo_sole_g.idx()].section is .None
+    assert m.globals[lo_sole_g.idx()].comdat is .None
+    assert m.globals[lo_grp_g.idx()].comdat is .Some(_)
     assert lto_t_has_init(m, lo_live_g)
     assert m.globals[lo_live_g.idx()].linkage == .LinkOnce
     assert lto_t_has_init(m, lo_ret_g)
     assert lto_t_has_init(m, lo_grp_g)
     assert lto_t_has_init(m, wk_dead_g)
+
+    // prune_dead_funcs also strips section and comdat from discarded sole-comdat linkonce.
+    let pm = backend.ir.Module.new("prune_lo_comdat")
+    let ps = pm.add_sig(backend.ir.Sig.simple(.C, [], [.I64]))
+    let pf = pm.declare_func("dead_lo", ps, .LinkOnce, 0)
+    lto_t_def_const(mut pm, pf, "dead_lo", ps, .I64, 7)
+    pm.funcs[pf.idx()].section = .Some(".text.dead_lo")
+    pm.funcs[pf.idx()].comdat = .Some("dead_lo")
+    assert prune_dead_funcs(mut pm)
+    assert pm.funcs[pf.idx()].body is .None
+    assert pm.funcs[pf.idx()].linkage == .AvailableExternally
+    assert pm.funcs[pf.idx()].section is .None
+    assert pm.funcs[pf.idx()].comdat is .None
+    assert lto_t_ok(pm)
 
     // Merging LinkOnce and Weak in either order keeps non-discardable Weak.
     let m_lo = lto_t_glob_mod("m_lo", backend.ir.Global.new("g", .LinkOnce, 8, true, .Zero(8)))

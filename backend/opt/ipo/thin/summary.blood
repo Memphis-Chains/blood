@@ -88,6 +88,7 @@ pub struct ThinGlobalSummary {
 pub struct ThinShardSummary {
     pub shard_idx: u32,
     pub emitted_insts: u32,
+    pub level: Level,
     pub funcs: Vec<ThinFuncSummary>,
     pub globals: Vec<ThinGlobalSummary>,
     pub ext_calls: Vec<ThinCallCount>,
@@ -283,31 +284,8 @@ priv fn tl_scan_avail_extern(
 }
 
 priv fn tl_resolve_local_vpr(mut lv: CcScan, mut funcs: Vec<ThinFuncSummary>, level: Level) {
-    let nf = lv.local_no_vpr.len()
-    let promote_local = cc_custom_enabled(level, .Module)
-    for fi in 0..nf {
-        if !lv.local_no_vpr[fi] { continue }
-        // Match `run_callconv_select`: local helpers are promoted only when
-        // per-module custom CC is enabled at `level`, and helpers that are
-        // address-taken, involved in musttail, or called strictly from cold
-        // sites will not become `CallConv.Internal` (cold-only ones become
-        // `CallConv.Cold`).
-        if !promote_local || lv.addr_taken[fi] || lv.has_musttail[fi] || cc_only_cold_calls(lv, fi) {
-            lv.local_no_vpr[fi] = false
-        }
-    }
-    if promote_local {
-        let cand = std.mem.replace(mut lv.local_no_vpr, [])
-        let no_pin: Vec<bool> = []
-        callconv_propagate_no_vpr(
-            mut cand,
-            lv.edge_start.view_of(),
-            lv.edge_len.view_of(),
-            lv.edges.view_of(),
-            no_pin.view_of(),
-        )
-        lv.local_no_vpr = move cand
-    }
+    let no_pin: Vec<bool> = []
+    cc_resolve_local_no_vpr(mut lv, level, no_pin.view_of())
     for si in 0..funcs.len() {
         if !funcs[si].no_vpr_local { continue }
         let fi = funcs[si].func_idx.to_u64()
@@ -1069,6 +1047,7 @@ pub fn thinlto_summarize(m: backend.ir.Module, shard_idx: u32, level: Level) -> 
     ThinShardSummary {
         shard_idx,
         emitted_insts,
+        level,
         funcs: move funcs,
         globals: move globals,
         ext_calls: move ext_calls,

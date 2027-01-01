@@ -311,7 +311,8 @@ priv fn a64_tp_emit_vec_reduce(
             .VReduceAdd => .Add,
             .VReduceAnd => .And,
             .VReduceOr => .Or,
-            _ => .Xor,
+            .VReduceXor => .Xor,
+            _ => fail .Internal { item: "arm64 tpde", what: "unexpected op in integer vector reduce emitter" },
         }
         a64_em_vec_reduce_int(mut ctx.enc, arr, rop, dst, src)?
         a64_tp_bind_gpr(mut ctx, rcv, dst)

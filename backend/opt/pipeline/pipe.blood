@@ -1,7 +1,8 @@
 namespace backend.opt
 
 /// Reusable per-pass scratch buffers kept separate from `AnalysisCache`.
-/// `cs` is lazily invalidated against `AnalysisCache` via `sync_cs`.
+/// Persistent `cfg_simplify` state lives in `AnalysisCache`; `cs` holds only
+/// ephemeral working buffers between runs.
 pub struct PassScratch {
     priv compact: backend.ir.CompactScratch,
     priv cs: SimplifyFlow,
@@ -32,8 +33,8 @@ pub fn PassScratch.new() -> PassScratch {
     }
 }
 
-/// Invalidates cached `cfg_simplify` scratch if `ac` is fresh, was invalidated,
-/// or differs from the `AnalysisCache` most recently synced with `ps`.
+/// Invalidates stale `cfg_simplify` state on `ac`, binds it to `ac.gen`,
+/// and clears ephemeral `cfg_simplify` scratch in `ps`.
 pub fn PassScratch.sync_cs(mut ps: PassScratch, mut ac: AnalysisCache) { cs_sync(mut ps.cs, mut ac) }
 
 @derive(Copy, Eq)
@@ -197,9 +198,9 @@ priv fn olib_apply_flow_keep(mut ac: AnalysisCache, mut ps: PassScratch, f: back
             if !ac.flow_valid {
                 ac.restamp_flow(f)
                 ac.restore_flow(depth)
-                if cs_before && cs_restamp_if_same_topo(mut ps.cs, f, keep.kind == .RestampParams) {
-                    let tok = ps.cs.cs_token
-                    cs_bind(mut ps.cs, mut ac, tok)
+                if cs_before && cs_restamp_if_same_topo(mut ac.cs_cache, f, keep.kind == .RestampParams) {
+                    cs_bind(mut ac)
+                    cs_invalidate(mut ps.cs)
                 }
             }
             if keep.kind == .RestampParams && nb > 1 {
@@ -241,7 +242,7 @@ priv fn olib_run_func_pass_mode(
     let ni_before = f.insts.len()
     let flow_before = olib_cache_flow_matches(ac, f)
     let dt_before = flow_before && ac.dt_valid
-    let cs_before = flow_before && cs_is_synced(ps.cs, ac) && cs_meta_stamp_matches(ps.cs, f)
+    let cs_before = flow_before && cs_cache_is_live(ac) && cs_cache_meta_matches(ac.cs_cache, f)
     let fsnap = FlowSnap {
         stamp: flow_stamp_of(f),
         flow: flow_before,
@@ -282,7 +283,7 @@ priv fn olib_run_func_pass_mode(
                 ac.ensure_flow(f)
                 ps.sync_cs(mut ac)
             }
-            let o = run_instcombine_cached(m, mut f, options.math_no_errno, ac, mut ps.ic)
+            let o = run_instcombine_cached(m, mut f, options.math_no_errno, mut ac, mut ps.ic)
             if ps.ic.inlined_memcmp {
                 o.feat_absent_clear = o.feat_absent_clear | OLIB_FEAT_LOAD
             }

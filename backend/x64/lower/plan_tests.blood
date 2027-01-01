@@ -1925,3 +1925,385 @@ test "x64 fuses 4-way And/Or ICmp trees into BrICmp4 and rejects invalid shapes"
         assert st.funcs == 8
     }
 }
+
+priv fn x64_plan_t_has_iconst(lf: LoweredFunc, want: u64) -> bool {
+    for mi in lf.minsts {
+        if mi is .Iconst { imm } {
+            if imm == want { break true }
+        }
+    } else { false }
+}
+
+priv fn x64_plan_t_find_shr64(lf: LoweredFunc, want_imm: u8) -> Option<u64> {
+    for i in 0..lf.minsts.len() {
+        if lf.minsts[i] is .ShiftRI { sz, op, imm } {
+            if sz == .Q64 && op == .Shr && imm == want_imm { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn x64_plan_t_op_vreg(lf: LoweredFunc, ii: u64, k: u64) -> backend.codegen.VReg {
+    let st = lf.ra.insts[ii].op_start.to_u64()
+    lf.ra.operands[st + k].vreg
+}
+
+priv fn x64_plan_t_img_has_bytes(img: backend.obj.Image, needle: [u8]) -> bool {
+    for i in 0..img.sections.len() {
+        if x64_vec_t_has_subseq(img.sections[i].data.view_of(), needle) { break true }
+    } else { false }
+}
+
+test "x64 lowers unsigned pow2 compares in BrICmp2/3/4 via ShiftRI and rotates last to a1" {
+    assert std.mem.size_of<LoweredIcmpArm>() <= 64
+    let m = backend.ir.Module.new("br_icmp_pow2_shr")
+    let k59: u64 = 0x07FF_FFFF_FFFF_FFFF
+    let k32: u64 = 0x0000_0001_0000_0000
+    let k40: u64 = 0x0000_0100_0000_0000
+    let k62: u64 = 0x3FFF_FFFF_FFFF_FFFF
+
+    let sig3 = m.add_sig(backend.ir.Sig.simple(.C, [.I64, .I64, .I64], [.I64]))
+    let sig4 = m.add_sig(backend.ir.Sig.simple(.C, [.I64, .I64, .I64, .I64], [.I64]))
+
+    // 1: BrICmp2 Or (direct): (x <u y) || (z >u k59) -> ShiftRI 59 rotated to a1.
+    let id_or2 = m.declare_func("or2_pow2", sig3, .External, 0)
+    let f1 = backend.ir.Func.new("or2_pow2", sig3)
+    let b1 = f1.add_block()
+    let t1 = f1.add_block()
+    let e1 = f1.add_block()
+    let x1 = f1.add_param(b1, .I64)
+    let y1 = f1.add_param(b1, .I64)
+    let z1 = f1.add_param(b1, .I64)
+    let c1a = f1.icmp(b1, .Ult, x1, y1)
+    let kc1 = f1.iconst(b1, .I64, k59)
+    let c1b = f1.icmp(b1, .Ugt, z1, kc1)
+    let o1 = f1.bin(b1, .Or, .I1, c1a, c1b)
+    let _ = f1.br_if(b1, o1, t1, [], e1, [])
+    let r1t = f1.iconst(t1, .I64, 1)
+    let _ = f1.ret1(t1, r1t)
+    let r1e = f1.iconst(e1, .I64, 0)
+    let _ = f1.ret1(e1, r1e)
+    m.define_func(id_or2, move f1)
+
+    // 2: BrICmp2 And (inverted): !((x <u (1 << 32)) && (y == 0)) -> is_or=true, a1=(.Q64, .Ne, 0).
+    let id_nand2 = m.declare_func("nand2_pow2", sig3, .External, 0)
+    let f2 = backend.ir.Func.new("nand2_pow2", sig3)
+    let b2 = f2.add_block()
+    let t2 = f2.add_block()
+    let e2 = f2.add_block()
+    let x2 = f2.add_param(b2, .I64)
+    let y2 = f2.add_param(b2, .I64)
+    let _ = f2.add_param(b2, .I64)
+    let kc2 = f2.iconst(b2, .I64, k32)
+    let c2a = f2.icmp(b2, .Ult, x2, kc2)
+    let z2 = f2.iconst(b2, .I64, 0)
+    let c2b = f2.icmp(b2, .Eq, y2, z2)
+    let a2c = f2.bin(b2, .And, .I1, c2a, c2b)
+    let n2 = f2.unary(b2, .Not, .I1, a2c)
+    let _ = f2.br_if(b2, n2, t2, [], e2, [])
+    let r2t = f2.iconst(t2, .I64, 1)
+    let _ = f2.ret1(t2, r2t)
+    let r2e = f2.iconst(e2, .I64, 0)
+    let _ = f2.ret1(e2, r2e)
+    m.define_func(id_nand2, move f2)
+
+    // 3: BrICmp3 And (direct): (x == y) && (z <=u k62) && (w != 0) -> ShiftRI 62 rotated to a1.
+    let id_and3 = m.declare_func("and3_pow2", sig4, .External, 0)
+    let f3 = backend.ir.Func.new("and3_pow2", sig4)
+    let b3 = f3.add_block()
+    let t3 = f3.add_block()
+    let e3 = f3.add_block()
+    let x3 = f3.add_param(b3, .I64)
+    let y3 = f3.add_param(b3, .I64)
+    let z3 = f3.add_param(b3, .I64)
+    let w3 = f3.add_param(b3, .I64)
+    let c3a = f3.icmp(b3, .Eq, x3, y3)
+    let kc3 = f3.iconst(b3, .I64, k62)
+    let c3b = f3.icmp(b3, .Ule, z3, kc3)
+    let z30 = f3.iconst(b3, .I64, 0)
+    let c3c = f3.icmp(b3, .Ne, w3, z30)
+    let i3 = f3.bin(b3, .And, .I1, c3a, c3b)
+    let o3 = f3.bin(b3, .And, .I1, i3, c3c)
+    let _ = f3.br_if(b3, o3, t3, [], e3, [])
+    let r3t = f3.iconst(t3, .I64, 1)
+    let _ = f3.ret1(t3, r3t)
+    let r3e = f3.iconst(e3, .I64, 0)
+    let _ = f3.ret1(e3, r3e)
+    m.define_func(id_and3, move f3)
+
+    // 4: BrICmp3 Or (inverted, constant on LHS, x shared with another arm and live after branch).
+    let id_nor3 = m.declare_func("nor3_pow2_live", sig3, .External, 0)
+    let f4 = backend.ir.Func.new("nor3_pow2_live", sig3)
+    let b4 = f4.add_block()
+    let t4 = f4.add_block()
+    let e4 = f4.add_block()
+    let x4 = f4.add_param(b4, .I64)
+    let y4 = f4.add_param(b4, .I64)
+    let z4 = f4.add_param(b4, .I64)
+    let c4a = f4.icmp(b4, .Slt, x4, y4)
+    let c4b = f4.icmp(b4, .Eq, y4, z4)
+    let kc4 = f4.iconst(b4, .I64, k59)
+    let c4c = f4.icmp(b4, .Ult, kc4, x4)
+    let i4 = f4.bin(b4, .Or, .I1, c4a, c4b)
+    let o4 = f4.bin(b4, .Or, .I1, i4, c4c)
+    let n4 = f4.unary(b4, .Not, .I1, o4)
+    let _ = f4.br_if(b4, n4, t4, [], e4, [])
+    let _ = f4.ret1(t4, x4)
+    let r4e = f4.iconst(e4, .I64, 0)
+    let _ = f4.ret1(e4, r4e)
+    m.define_func(id_nor3, move f4)
+
+    // 5: BrICmp4 Or (opt_size, 5 GPRs incl. tmp; preceding ISub compare, w shared and live-out).
+    let id_sub_or4 = m.declare_func("sub_or4_pow2", sig4, .External, backend.ir.FATTR_OPT_SIZE)
+    let f5 = backend.ir.Func.new("sub_or4_pow2", sig4)
+    f5.attrs = backend.ir.FATTR_OPT_SIZE
+    let b5 = f5.add_block()
+    let t5 = f5.add_block()
+    let e5 = f5.add_block()
+    let x5 = f5.add_param(b5, .I64)
+    let y5 = f5.add_param(b5, .I64)
+    let z5 = f5.add_param(b5, .I64)
+    let w5 = f5.add_param(b5, .I64)
+    let diff5 = f5.bin(b5, .ISub, .I64, x5, y5)
+    let c5a = f5.icmp(b5, .Ult, x5, y5)
+    let z50 = f5.iconst(b5, .I64, 0)
+    let c5b = f5.icmp(b5, .Eq, z5, z50)
+    let kc5 = f5.iconst(b5, .I64, k59)
+    let c5c = f5.icmp(b5, .Ugt, w5, kc5)
+    let c5d = f5.icmp(b5, .Ne, w5, z5)
+    let l5 = f5.bin(b5, .Or, .I1, c5a, c5b)
+    let r5 = f5.bin(b5, .Or, .I1, c5c, c5d)
+    let o5 = f5.bin(b5, .Or, .I1, l5, r5)
+    let _ = f5.br_if(b5, o5, t5, [], e5, [])
+    let _ = f5.ret1(t5, w5)
+    let _ = f5.ret1(e5, diff5)
+    m.define_func(id_sub_or4, move f5)
+
+    // 6: BrICmp4 And (opt_size, 5 GPRs, inverted, two pow2 arms: k=40 at c1 and k=59 at c4 -> k=59 at a1).
+    let id_nand4 = m.declare_func("nand4_two_pow2", sig4, .External, backend.ir.FATTR_OPT_SIZE)
+    let f6 = backend.ir.Func.new("nand4_two_pow2", sig4)
+    f6.attrs = backend.ir.FATTR_OPT_SIZE
+    let b6 = f6.add_block()
+    let t6 = f6.add_block()
+    let e6 = f6.add_block()
+    let x6 = f6.add_param(b6, .I64)
+    let y6 = f6.add_param(b6, .I64)
+    let z6 = f6.add_param(b6, .I64)
+    let w6 = f6.add_param(b6, .I64)
+    let kc6a = f6.iconst(b6, .I64, k40)
+    let c6a = f6.icmp(b6, .Uge, x6, kc6a)
+    let c6b = f6.icmp(b6, .Eq, y6, z6)
+    let c6c = f6.icmp(b6, .Slt, z6, w6)
+    let kc6d = f6.iconst(b6, .I64, k59)
+    let c6d = f6.icmp(b6, .Ugt, w6, kc6d)
+    let l6 = f6.bin(b6, .And, .I1, c6a, c6b)
+    let r6 = f6.bin(b6, .And, .I1, c6c, c6d)
+    let o6 = f6.bin(b6, .And, .I1, l6, r6)
+    let n6 = f6.unary(b6, .Not, .I1, o6)
+    let _ = f6.br_if(b6, n6, t6, [], e6, [])
+    let r6t = f6.iconst(t6, .I64, 1)
+    let _ = f6.ret1(t6, r6t)
+    let r6e = f6.iconst(e6, .I64, 0)
+    let _ = f6.ret1(e6, r6e)
+    m.define_func(id_nand4, move f6)
+
+    // 7: BrICmp4 Or at speed with 4 distinct GPRs (x, y, z, single-use tmp for w) -> fused.
+    let id_or4_spd = m.declare_func("or4_pow2_spd", sig4, .External, 0)
+    let f7 = backend.ir.Func.new("or4_pow2_spd", sig4)
+    let b7 = f7.add_block()
+    let t7 = f7.add_block()
+    let e7 = f7.add_block()
+    let x7 = f7.add_param(b7, .I64)
+    let y7 = f7.add_param(b7, .I64)
+    let z7 = f7.add_param(b7, .I64)
+    let w7 = f7.add_param(b7, .I64)
+    let c7a = f7.icmp(b7, .Ult, x7, y7)
+    let z70 = f7.iconst(b7, .I64, 0)
+    let c7b = f7.icmp(b7, .Eq, z7, z70)
+    let kc7 = f7.iconst(b7, .I64, k59)
+    let c7c = f7.icmp(b7, .Ugt, w7, kc7)
+    let z71 = f7.iconst(b7, .I64, 1)
+    let c7d = f7.icmp(b7, .Eq, z7, z71)
+    let l7 = f7.bin(b7, .Or, .I1, c7a, c7b)
+    let r7 = f7.bin(b7, .Or, .I1, c7c, c7d)
+    let o7 = f7.bin(b7, .Or, .I1, l7, r7)
+    let _ = f7.br_if(b7, o7, t7, [], e7, [])
+    let r7t = f7.iconst(t7, .I64, 1)
+    let _ = f7.ret1(t7, r7t)
+    let r7e = f7.iconst(e7, .I64, 0)
+    let _ = f7.ret1(e7, r7e)
+    m.define_func(id_or4_spd, move f7)
+
+    // 8: Same 4-way Or at speed with w live-out (5 GPRs: x, y, z, w, tmp) -> fused into BrICmp4 with fresh tmp.
+    let id_or4_live_spd = m.declare_func("or4_pow2_live_spd", sig4, .External, 0)
+    let f8 = backend.ir.Func.new("or4_pow2_live_spd", sig4)
+    let b8 = f8.add_block()
+    let t8 = f8.add_block()
+    let e8 = f8.add_block()
+    let x8 = f8.add_param(b8, .I64)
+    let y8 = f8.add_param(b8, .I64)
+    let z8 = f8.add_param(b8, .I64)
+    let w8 = f8.add_param(b8, .I64)
+    let c8a = f8.icmp(b8, .Ult, x8, y8)
+    let z80 = f8.iconst(b8, .I64, 0)
+    let c8b = f8.icmp(b8, .Eq, z8, z80)
+    let kc8 = f8.iconst(b8, .I64, k59)
+    let c8c = f8.icmp(b8, .Ugt, w8, kc8)
+    let z81 = f8.iconst(b8, .I64, 1)
+    let c8d = f8.icmp(b8, .Eq, z8, z81)
+    let l8 = f8.bin(b8, .Or, .I1, c8a, c8b)
+    let r8 = f8.bin(b8, .Or, .I1, c8c, c8d)
+    let o8 = f8.bin(b8, .Or, .I1, l8, r8)
+    let _ = f8.br_if(b8, o8, t8, [], e8, [])
+    let _ = f8.ret1(t8, w8)
+    let r8e = f8.iconst(e8, .I64, 0)
+    let _ = f8.ret1(e8, r8e)
+    m.define_func(id_or4_live_spd, move f8)
+
+    assert (try backend.ir.verify_module(m)) is .Ok(_)
+
+    // Check 1: or2_pow2
+    let .Some(lf1) = x64_plan_t_lower(m, id_or2.idx()) else { assert false; return }
+    assert !x64_plan_t_has_iconst(lf1, k59)
+    let .Some(sh1) = x64_plan_t_find_shr64(lf1, 59) else { assert false; return }
+    assert sh1 + 1 < lf1.minsts.len()
+    match lf1.minsts[sh1 + 1] {
+        .BrICmp2 { is_or, sz1, cc1, has_imm1, imm1, sz2, cc2, has_imm2, imm2: _ } => {
+            assert is_or && sz1 == .Q64 && cc1 == .Ne && has_imm1 && imm1 == 0
+            assert sz2 == .Q64 && cc2 == .B && !has_imm2
+            assert x64_plan_t_op_vreg(lf1, sh1 + 1, 0) == x64_plan_t_op_vreg(lf1, sh1, 0)
+        }
+        _ => { assert false; return }
+    }
+    assert (try verify_lowered_operands(lf1)) is .Ok(_)
+
+    // Check 2: nand2_pow2
+    let .Some(lf2) = x64_plan_t_lower(m, id_nand2.idx()) else { assert false; return }
+    assert !x64_plan_t_has_iconst(lf2, k32)
+    let .Some(sh2) = x64_plan_t_find_shr64(lf2, 32) else { assert false; return }
+    match lf2.minsts[sh2 + 1] {
+        .BrICmp2 { is_or, sz1, cc1, has_imm1, imm1, sz2, cc2, has_imm2, imm2 } => {
+            assert is_or && sz1 == .Q64 && cc1 == .Ne && has_imm1 && imm1 == 0
+            assert sz2 == .Q64 && cc2 == .Ne && has_imm2 && imm2 == 0
+            assert x64_plan_t_op_vreg(lf2, sh2 + 1, 0) == x64_plan_t_op_vreg(lf2, sh2, 0)
+        }
+        _ => { assert false; return }
+    }
+    assert (try verify_lowered_operands(lf2)) is .Ok(_)
+
+    // Check 3: and3_pow2
+    let .Some(lf3) = x64_plan_t_lower(m, id_and3.idx()) else { assert false; return }
+    assert !x64_plan_t_has_iconst(lf3, k62)
+    let .Some(sh3) = x64_plan_t_find_shr64(lf3, 62) else { assert false; return }
+    match lf3.minsts[sh3 + 1] {
+        .BrICmp3 { is_or, sz1, cc1, has_imm1, imm1, sz2, cc2, has_imm2, imm2: _, sz3, cc3, has_imm3, imm3 } => {
+            assert !is_or && sz1 == .Q64 && cc1 == .E && has_imm1 && imm1 == 0
+            assert sz2 == .Q64 && cc2 == .E && !has_imm2
+            assert sz3 == .Q64 && cc3 == .Ne && has_imm3 && imm3 == 0
+            assert x64_plan_t_op_vreg(lf3, sh3 + 1, 0) == x64_plan_t_op_vreg(lf3, sh3, 0)
+        }
+        _ => { assert false; return }
+    }
+    assert (try verify_lowered_operands(lf3)) is .Ok(_)
+
+    // Check 4: nor3_pow2_live (tmp != x, a1 uses tmp, a2 uses x)
+    let .Some(lf4) = x64_plan_t_lower(m, id_nor3.idx()) else { assert false; return }
+    assert !x64_plan_t_has_iconst(lf4, k59)
+    let .Some(sh4) = x64_plan_t_find_shr64(lf4, 59) else { assert false; return }
+    let tmp4 = x64_plan_t_op_vreg(lf4, sh4, 0)
+    let src4 = x64_plan_t_op_vreg(lf4, sh4, 1)
+    assert tmp4 != src4
+    match lf4.minsts[sh4 + 1] {
+        .BrICmp3 { is_or, sz1, cc1, has_imm1, imm1, sz2: _, cc2, has_imm2, imm2: _, sz3: _, cc3, has_imm3, imm3: _ } => {
+            assert !is_or && sz1 == .Q64 && cc1 == .E && has_imm1 && imm1 == 0
+            assert cc2 == .Ge && !has_imm2 && cc3 == .Ne && !has_imm3
+            assert x64_plan_t_op_vreg(lf4, sh4 + 1, 0) == tmp4
+            assert x64_plan_t_op_vreg(lf4, sh4 + 1, 1) == src4
+        }
+        _ => { assert false; return }
+    }
+    assert (try verify_lowered_operands(lf4)) is .Ok(_)
+
+    // Check 5: sub_or4_pow2 (ISub before ShiftRI 59 before BrICmp4; w preserved for a4 and ret)
+    let .Some(lf5) = x64_plan_t_lower(m, id_sub_or4.idx()) else { assert false; return }
+    assert !x64_plan_t_has_iconst(lf5, k59)
+    let .Some(sh5) = x64_plan_t_find_shr64(lf5, 59) else { assert false; return }
+    let has_sub_before = for i in 0..sh5 {
+        if lf5.minsts[i] is .AluRR { sz, op } {
+            if sz == .Q64 && op == .Sub { break true }
+        }
+    } else { false }
+    assert has_sub_before
+    let tmp5 = x64_plan_t_op_vreg(lf5, sh5, 0)
+    let src5 = x64_plan_t_op_vreg(lf5, sh5, 1)
+    assert tmp5 != src5
+    match lf5.minsts[sh5 + 1] {
+        .BrICmp4 { is_or, a1, a2, a3, a4 } => {
+            assert is_or
+            assert a1 == IcmpArm { sz: .Q64, cc: .Ne, has_imm: true, imm: 0 }
+            assert a2 == IcmpArm { sz: .Q64, cc: .B, has_imm: false, imm: 0 }
+            assert a3 == IcmpArm { sz: .Q64, cc: .E, has_imm: true, imm: 0 }
+            assert a4 == IcmpArm { sz: .Q64, cc: .Ne, has_imm: false, imm: 0 }
+            // Operands: [tmp5, x5, y5, z5, w5, z5].
+            assert x64_plan_t_op_vreg(lf5, sh5 + 1, 0) == tmp5
+            assert x64_plan_t_op_vreg(lf5, sh5 + 1, 4) == src5
+        }
+        _ => { assert false; return }
+    }
+    assert (try verify_lowered_operands(lf5)) is .Ok(_)
+
+    // Check 6: nand4_two_pow2 (last ShiftRI (k=59) rotated to a1, earlier ShiftRI (k=40) at a2)
+    let .Some(lf6) = x64_plan_t_lower(m, id_nand4.idx()) else { assert false; return }
+    assert !x64_plan_t_has_iconst(lf6, k40)
+    assert !x64_plan_t_has_iconst(lf6, k59)
+    let .Some(sh6_40) = x64_plan_t_find_shr64(lf6, 40) else { assert false; return }
+    let .Some(sh6_59) = x64_plan_t_find_shr64(lf6, 59) else { assert false; return }
+    assert sh6_40 < sh6_59
+    match lf6.minsts[sh6_59 + 1] {
+        .BrICmp4 { is_or, a1, a2, a3, a4 } => {
+            assert is_or
+            assert a1 == IcmpArm { sz: .Q64, cc: .E, has_imm: true, imm: 0 }
+            assert a2 == IcmpArm { sz: .Q64, cc: .E, has_imm: true, imm: 0 }
+            assert a3 == IcmpArm { sz: .Q64, cc: .Ne, has_imm: false, imm: 0 }
+            assert a4 == IcmpArm { sz: .Q64, cc: .Ge, has_imm: false, imm: 0 }
+            assert x64_plan_t_op_vreg(lf6, sh6_59 + 1, 0) == x64_plan_t_op_vreg(lf6, sh6_59, 0)
+            assert x64_plan_t_op_vreg(lf6, sh6_59 + 1, 1) == x64_plan_t_op_vreg(lf6, sh6_40, 0)
+        }
+        _ => { assert false; return }
+    }
+    assert (try verify_lowered_operands(lf6)) is .Ok(_)
+
+    // Check 7: or4_pow2_spd (4 GPRs, single-use w -> fused at speed with ShiftRI 59 at a1)
+    let .Some(lf7) = x64_plan_t_lower(m, id_or4_spd.idx()) else { assert false; return }
+    assert !x64_plan_t_has_iconst(lf7, k59)
+    let .Some(sh7) = x64_plan_t_find_shr64(lf7, 59) else { assert false; return }
+    assert lf7.minsts[sh7 + 1] is .BrICmp4
+    assert x64_plan_t_op_vreg(lf7, sh7 + 1, 0) == x64_plan_t_op_vreg(lf7, sh7, 0)
+    assert (try verify_lowered_operands(lf7)) is .Ok(_)
+
+    // Check 8: or4_pow2_live_spd (5 GPRs with live-out w -> fused at speed with ShiftRI 59 at a1, tmp != w)
+    let .Some(lf8) = x64_plan_t_lower(m, id_or4_live_spd.idx()) else { assert false; return }
+    assert !x64_plan_t_has_iconst(lf8, k59)
+    let .Some(sh8) = x64_plan_t_find_shr64(lf8, 59) else { assert false; return }
+    let tmp8 = x64_plan_t_op_vreg(lf8, sh8, 0)
+    let src8 = x64_plan_t_op_vreg(lf8, sh8, 1)
+    assert tmp8 != src8
+    assert lf8.minsts[sh8 + 1] is .BrICmp4
+    assert x64_plan_t_op_vreg(lf8, sh8 + 1, 0) == tmp8
+    assert (try verify_lowered_operands(lf8)) is .Ok(_)
+
+    // Compile on both Fast and Ion RAs with frame pointer forced on and confirm no 64-bit movabs constants.
+    let le59: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x07]
+    let le62: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3F]
+    let kinds: Vec<backend.codegen.RaKind> = [.Fast, .Ion]
+    for k in kinds.view_of() {
+        let spec = backend.codegen.TargetSpec.x64_linux_default().with_frame_pointer(.All)
+        spec.ra = k
+        spec.verify_ra = true
+        let .Ok(pair) = try compile_module(m, spec) else { assert false; return }
+        let (img, st) = pair
+        assert st.funcs == 8
+        assert !x64_plan_t_img_has_bytes(img, le59[0..8])
+        assert !x64_plan_t_img_has_bytes(img, le62[0..8])
+    }
+}

@@ -108,9 +108,8 @@ priv const INTERNAL_EXTRA_FPR_LO: u64 = 0x3FFF_00FF_0000_0000 // V0..V7, V16..V2
 ///
 /// This is the standard caller-saved set: X0..X15, X16, X17, X30 and
 /// V0..V7, V16..V31. V8..V15 (low 64 bits only, per AAPCS64) stay live for
-/// scalar F32/F64 values. Use `call_clobbers_all_fpr` when a 128-bit vector
-/// is live across a call, because an external C callee may clobber the upper
-/// 64 bits of V8..V15.
+/// scalar F32/F64 values; `RegEnv.low64_preserved` informs RA that calls without
+/// `RA_INST_CALL_FULL_VEC` clobber the upper 64 bits of V8..V15 for wider values.
 @inline(always)
 priv fn aapcs_call_clobbers() -> backend.codegen.PRegSet {
     backend.codegen.PRegSet { lo: AAPCS_CLOBBERS_LO, hi: 0 }
@@ -118,9 +117,9 @@ priv fn aapcs_call_clobbers() -> backend.codegen.PRegSet {
 
 /// Return the call clobber set with all 32 FP/SIMD registers marked clobbered.
 ///
-/// Use this for calls in any function that keeps a 128-bit vector live across
-/// a call: AAPCS64 only guarantees D8..D15 (low 64 bits) survive a call to an
-/// external C function.
+/// Used for `inner_clobbers` so `.Cold`/`.Internal` callers (which preserve full
+/// 128-bit Q8..Q15) save Q8..Q15 around any AAPCS64 call, since AAPCS64 only
+/// guarantees D8..D15 (low 64 bits) survive.
 @inline(always)
 priv fn call_clobbers_all_fpr() -> backend.codegen.PRegSet {
     backend.codegen.PRegSet { lo: AAPCS_CLOBBERS_LO | AAPCS_CALLEE_FPR_LO, hi: 0 }

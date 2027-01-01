@@ -154,7 +154,7 @@ priv fn a64_tp_emit_fp_bin(
                 .FDiv => ctx.enc.v_fdiv(arr, d, ra, rb),
                 .FMin => a64_tp_emit_vfp_minmax(mut ctx.enc, arr, false, d, ra, rb),
                 .FMax => a64_tp_emit_vfp_minmax(mut ctx.enc, arr, true, d, ra, rb),
-                _ => {
+                .FCopysign => {
                     if ty == .F64x2 {
                         ctx.enc.mov_imm64(IP1, 0x8000_0000_0000_0000)
                     } else {
@@ -164,6 +164,7 @@ priv fn a64_tp_emit_fp_bin(
                     ctx.enc.v_bsl(V30, rb, ra)
                     ctx.enc.v_mov_rr(d, V30)
                 }
+                _ => fail .Internal { item: "arm64 tpde", what: "unexpected op in fp binary emitter" },
             }
             a64_tp_bind_fpr(mut ctx, rcv, d)
         }
@@ -180,7 +181,7 @@ priv fn a64_tp_emit_fp_bin(
             .FDiv => ctx.enc.fdiv(ae_fp_width(is_f64), d, ra, rb),
             .FMin => a64_tp_emit_fp_minmax(mut ctx.enc, ae_fp_width(is_f64), false, d, ra, rb),
             .FMax => a64_tp_emit_fp_minmax(mut ctx.enc, ae_fp_width(is_f64), true, d, ra, rb),
-            _ => {
+            .FCopysign => {
                 if is_f64 {
                     ctx.enc.mov_imm64(IP1, 0x8000_0000_0000_0000)
                     ctx.enc.fmov_from_gpr(.F64, V30, IP1)
@@ -191,6 +192,7 @@ priv fn a64_tp_emit_fp_bin(
                 ctx.enc.v_bsl(V30, rb, ra)
                 ctx.enc.fmov_rr(ae_fp_width(is_f64), d, V30)
             }
+            _ => fail .Internal { item: "arm64 tpde", what: "unexpected op in fp binary emitter" },
         }
         a64_tp_bind_fpr(mut ctx, rcv, d)
     }
@@ -212,7 +214,7 @@ priv fn a64_tp_emit_fp_un(
             .FNeg => ctx.enc.v_fneg(arr, d, ra),
             .FAbs => ctx.enc.v_fabs(arr, d, ra),
             .FSqrt => ctx.enc.v_fsqrt(arr, d, ra),
-            _ => {
+            .FFloor | .FCeil | .FTrunc | .FNearest => {
                 let is_f64 = ty == .F64x2
                 let lanes = ty.lanes().to_u64()
                 ctx.enc.v_movi_zero(V31)
@@ -223,12 +225,14 @@ priv fn a64_tp_emit_fp_un(
                         .FFloor => ctx.enc.frintm(ae_fp_width(is_f64), V30, V30),
                         .FCeil => ctx.enc.frintp(ae_fp_width(is_f64), V30, V30),
                         .FTrunc => ctx.enc.frintz(ae_fp_width(is_f64), V30, V30),
-                        _ => ctx.enc.frintn(ae_fp_width(is_f64), V30, V30),
+                        .FNearest => ctx.enc.frintn(ae_fp_width(is_f64), V30, V30),
+                        _ => fail .Internal { item: "arm64 tpde", what: "unexpected op in fp unary emitter" },
                     }
                     ctx.enc.v_ins_elem(arr, V31, li, V30, 0)
                 }
                 ctx.enc.v_mov_rr(d, V31)
             }
+            _ => fail .Internal { item: "arm64 tpde", what: "unexpected op in fp unary emitter" },
         }
     } else {
         let is_f64 = ty == .F64
@@ -239,7 +243,8 @@ priv fn a64_tp_emit_fp_un(
             .FFloor => ctx.enc.frintm(ae_fp_width(is_f64), d, ra),
             .FCeil => ctx.enc.frintp(ae_fp_width(is_f64), d, ra),
             .FTrunc => ctx.enc.frintz(ae_fp_width(is_f64), d, ra),
-            _ => ctx.enc.frintn(ae_fp_width(is_f64), d, ra),
+            .FNearest => ctx.enc.frintn(ae_fp_width(is_f64), d, ra),
+            _ => fail .Internal { item: "arm64 tpde", what: "unexpected op in fp unary emitter" },
         }
     }
     a64_tp_bind_fpr(mut ctx, rcv, d)

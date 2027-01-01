@@ -4843,3 +4843,361 @@ test "ra_ion: spill_at_def counts downstream Reg -> Stack edges past lower-tier 
     iont_check_sad_downstream(400, 100, 60, 4, 300, 100, 3, true)
     iont_check_sad_downstream(400, 100, 60, 4, 300, 50, 3, false)
 }
+
+priv fn iont_run_kind(f: RaFunc, env: RegEnv, kind: RaKind) -> Option<RaResult> {
+    let out: Option<RaResult> = .None
+    try {
+        let r = allocate(f, env, kind)?
+        check_alloc(f, env, r)?
+        if iont_check_invariants(f, env, r) {
+            out = .Some(move r)
+        }
+    } catch {
+        Error.Unsupported { .. } => return Option<RaResult>.None
+        Error.Internal { .. } => return Option<RaResult>.None
+    }
+    out
+}
+
+priv fn iont_low64_env(n_flt: u8, n_low64: u8) -> RegEnv {
+    let env = iont_make_env(2, 1, n_flt, n_low64, 2)
+    let low64 = PRegSet.empty()
+    let start = if n_flt > n_low64 { n_flt - n_low64 } else { 0 }
+    for i in start.to_u64()..n_flt.to_u64() {
+        low64.add(PReg { id: (32 + i).to_u8() })
+    }
+    env.low64_preserved = low64
+    env
+}
+
+priv fn iont_count_stack_edits_for_units(r: RaResult, units: u8) -> (u32, u32) {
+    let spills: u32 = 0
+    let reloads: u32 = 0
+    for i in 0..r.before_edits.len() {
+        for e in r.before_edits[i].view_of() {
+            if e.units == units {
+                if e.to.is_stack() { spills += 1 }
+                if e.from.is_stack() { reloads += 1 }
+            }
+        }
+        for e in r.after_edits[i].view_of() {
+            if e.units == units {
+                if e.to.is_stack() { spills += 1 }
+                if e.from.is_stack() { reloads += 1 }
+            }
+        }
+    }
+    for b in 0..r.edge_edits.len() {
+        for si in 0..r.edge_edits[b].len() {
+            for e in r.edge_edits[b][si].view_of() {
+                if e.units == units {
+                    if e.to.is_stack() { spills += 1 }
+                    if e.from.is_stack() { reloads += 1 }
+                }
+            }
+        }
+    }
+    (spills, reloads)
+}
+
+test "ra: low64_preserved spills 2-unit FPR across empty-clobber call unless FULL_VEC" {
+    let env = iont_low64_env(1, 1)
+    let r32 = PReg { id: 32 }
+    let kinds: [RaKind; 2] = [.Ion, .Fast]
+
+    // 1. Ordinary call (empty explicit clobber mask): 2-unit value must spill and reload.
+    let f_ord = RaFunc.new()
+    let v0 = f_ord.new_vreg(.Float, 2)
+    let _ = f_ord.push_inst([Operand.def_reg(v0)], 0, 0)
+    let _ = f_ord.push_inst([], RA_INST_CALL, 0)
+    let _ = f_ord.push_inst([Operand.use_reg(v0)], 0, 0)
+    let _ = f_ord.push_inst([Operand.use_reg(v0)], RA_INST_RET, 0)
+    iont_push_block(mut f_ord, 0, 4, [], [], [], 0, false)
+
+    for kind in kinds[0..2] {
+        let .Some(r) = iont_run_kind(f_ord, env, kind) else {
+            assert false
+            continue
+        }
+        assert r.num_spills >= 1
+        assert r.num_reloads >= 1
+        assert r.spill_units >= 2
+    }
+
+    // 2. Same call tagged RA_INST_CALL_FULL_VEC: 2-unit value stays in r32 with no spill.
+    let f_full = RaFunc.new()
+    let v1 = f_full.new_vreg(.Float, 2)
+    let _ = f_full.push_inst([Operand.def_reg(v1)], 0, 0)
+    let _ = f_full.push_inst([], RA_INST_CALL | RA_INST_CALL_FULL_VEC, 0)
+    let _ = f_full.push_inst([Operand.use_reg(v1)], 0, 0)
+    let _ = f_full.push_inst([Operand.use_reg(v1)], RA_INST_RET, 0)
+    iont_push_block(mut f_full, 0, 4, [], [], [], 0, false)
+
+    for kind in kinds[0..2] {
+        let .Some(r) = iont_run_kind(f_full, env, kind) else {
+            assert false
+            continue
+        }
+        assert r.num_spills == 0
+        assert r.num_reloads == 0
+        assert r.spill_units == 0
+        assert r.allocs[0] == .Reg(r32)
+        assert r.allocs[1] == .Reg(r32)
+        assert r.allocs[2] == .Reg(r32)
+    }
+
+    // 3. High-word PReg (id >= 64) in low64_preserved with empty explicit clobber mask.
+    let r65 = PReg { id: 65 }
+    let hi_cs = PRegSet.empty()
+    hi_cs.add(r65)
+    let env_hi = RegEnv {
+        int_regs: [PReg { id: 0 }],
+        float_regs: [r65],
+        callee_saved: hi_cs,
+        low64_preserved: hi_cs,
+        int_scratch: PReg { id: 30 },
+        float_scratch: PReg { id: 62 },
+        max_vec_units: 2,
+        int_via_float: .Disabled,
+    }
+    for kind in kinds[0..2] {
+        let .Some(r) = iont_run_kind(f_ord, env_hi, kind) else {
+            assert false
+            continue
+        }
+        assert r.num_spills >= 1
+        assert r.num_reloads >= 1
+        let .Some(rf) = iont_run_kind(f_full, env_hi, kind) else {
+            assert false
+            continue
+        }
+        assert rf.num_spills == 0
+        assert rf.spill_units == 0
+    }
+}
+
+test "ra: low64_preserved keeps 1-unit scalar while spilling 2-unit vector across call" {
+    let env = iont_low64_env(3, 2)
+    let caller_clob = iont_caller_clobber(env)
+    let f = RaFunc.new()
+    let cid = f.intern_clobber(caller_clob)
+    let s = f.new_vreg(.Float, 1)
+    let w = f.new_vreg(.Float, 2)
+    let _ = f.push_inst([Operand.def_reg(s)], 0, 0)
+    let _ = f.push_inst([Operand.def_reg(w)], 0, 0)
+    let _ = f.push_inst([], RA_INST_CALL, cid)
+    let _ = f.push_inst([Operand.use_reg(s), Operand.use_reg(w)], 0, 0)
+    let _ = f.push_inst([], RA_INST_CALL, cid)
+    let _ = f.push_inst([Operand.use_reg(s), Operand.use_reg(w)], RA_INST_RET, 0)
+    iont_push_block(mut f, 0, 6, [], [], [], 0, false)
+
+    let .Some(ri) = iont_run_kind(f, env, .Ion) else {
+        assert false
+        return
+    }
+    let (s_sp, s_rl) = iont_count_stack_edits_for_units(ri, 1)
+    let (w_sp, w_rl) = iont_count_stack_edits_for_units(ri, 2)
+    assert s_sp == 0 && s_rl == 0
+    assert w_sp >= 1 && w_rl >= 2
+    assert ri.allocs[0] == ri.allocs[2] && ri.allocs[2] == ri.allocs[4]
+    if ri.allocs[0] is .Reg(sp) {
+        assert env.low64_preserved.has(sp)
+    } else {
+        assert false
+    }
+
+    // With only low64_preserved FPRs and empty clobber, alloc_local also keeps the scalar.
+    let env2 = iont_low64_env(2, 2)
+    let f2 = RaFunc.new()
+    let s2 = f2.new_vreg(.Float, 1)
+    let w2 = f2.new_vreg(.Float, 2)
+    let _ = f2.push_inst([Operand.def_reg(s2)], 0, 0)
+    let _ = f2.push_inst([Operand.def_reg(w2)], 0, 0)
+    let _ = f2.push_inst([], RA_INST_CALL, 0)
+    let _ = f2.push_inst([Operand.use_reg(s2), Operand.use_reg(w2)], 0, 0)
+    let _ = f2.push_inst([], RA_INST_CALL, 0)
+    let _ = f2.push_inst([Operand.use_reg(s2), Operand.use_reg(w2)], RA_INST_RET, 0)
+    iont_push_block(mut f2, 0, 6, [], [], [], 0, false)
+    let kinds: [RaKind; 2] = [.Ion, .Fast]
+    for kind in kinds[0..2] {
+        let .Some(r) = iont_run_kind(f2, env2, kind) else {
+            assert false
+            continue
+        }
+        let (sp1, rl1) = iont_count_stack_edits_for_units(r, 1)
+        let (sp2, rl2) = iont_count_stack_edits_for_units(r, 2)
+        assert sp1 == 0 && rl1 == 0
+        assert sp2 >= 1 && rl2 >= 2
+    }
+}
+
+test "ra: low64_preserved handles wide call def, dying arg, live-across arg, and EarlyDef" {
+    let env = iont_low64_env(1, 1)
+    let r32 = PReg { id: 32 }
+    let kinds: [RaKind; 2] = [.Ion, .Fast]
+
+    // 1. Wide call arg dying at the call + wide return defined by the call: no spill needed.
+    let f_io = RaFunc.new()
+    let arg = f_io.new_vreg(.Float, 2)
+    let retv = f_io.new_vreg(.Float, 2)
+    let _ = f_io.push_inst([Operand.def_reg(arg)], 0, 0)
+    let _ = f_io.push_inst([Operand.def_fixed(retv, r32), Operand.use_fixed(arg, r32)], RA_INST_CALL, 0)
+    let _ = f_io.push_inst([Operand.use_reg(retv)], 0, 0)
+    let _ = f_io.push_inst([Operand.use_reg(retv)], RA_INST_RET, 0)
+    iont_push_block(mut f_io, 0, 4, [], [], [], 0, false)
+    for kind in kinds[0..2] {
+        let .Some(r) = iont_run_kind(f_io, env, kind) else {
+            assert false
+            continue
+        }
+        assert r.num_spills == 0
+        assert r.num_reloads == 0
+    }
+
+    // 2. Wide call arg ALSO used after the call (must spill and invalidate reload cache).
+    let f_live = RaFunc.new()
+    let a2 = f_live.new_vreg(.Float, 2)
+    let _ = f_live.push_inst([Operand.def_reg(a2)], 0, 0)
+    let _ = f_live.push_inst([Operand.use_fixed(a2, r32)], RA_INST_CALL, 0)
+    let _ = f_live.push_inst([Operand.use_reg(a2)], RA_INST_RET, 0)
+    iont_push_block(mut f_live, 0, 3, [], [], [], 0, false)
+    for kind in kinds[0..2] {
+        let .Some(r) = iont_run_kind(f_live, env, kind) else {
+            assert false
+            continue
+        }
+        assert r.num_spills >= 1
+        assert r.num_reloads >= 1
+    }
+
+    // 3. Fixed wide EarlyDef in low64_preserved is rejected on ordinary call, allowed on FULL_VEC.
+    let f_fe = RaFunc.new()
+    let ev = f_fe.new_vreg(.Float, 2)
+    let _ = f_fe.push_inst([Operand { vreg: ev, kind: .EarlyDef, constraint: .Fixed(r32) }], RA_INST_CALL, 0)
+    let _ = f_fe.push_inst([Operand.use_reg(ev)], RA_INST_RET, 0)
+    iont_push_block(mut f_fe, 0, 2, [], [], [], 0, false)
+    for kind in kinds[0..2] {
+        assert (try allocate(f_fe, env, kind)) is .Err(_)
+    }
+    f_fe.insts[0].flags = RA_INST_CALL | RA_INST_CALL_FULL_VEC
+    for kind in kinds[0..2] {
+        assert iont_run_kind(f_fe, env, kind) is .Some(_)
+    }
+
+    // 4. Free wide EarlyDef avoids low64_preserved r32 (listed first) and picks r33.
+    let r33 = PReg { id: 33 }
+    let env_mix = iont_make_env(2, 1, 2, 2, 2)
+    let only_r32 = PRegSet.empty()
+    only_r32.add(r32)
+    env_mix.low64_preserved = only_r32
+    let f_ed = RaFunc.new()
+    let ed = f_ed.new_vreg(.Float, 2)
+    let _ = f_ed.push_inst([Operand.def_early(ed)], RA_INST_CALL, 0)
+    let _ = f_ed.push_inst([Operand.use_reg(ed)], RA_INST_RET, 0)
+    iont_push_block(mut f_ed, 0, 2, [], [], [], 0, false)
+    for kind in kinds[0..2] {
+        let .Some(r) = iont_run_kind(f_ed, env_mix, kind) else {
+            assert false
+            continue
+        }
+        assert r.allocs[0] == .Reg(r33)
+    }
+}
+
+test "ra: low64_preserved across loop with call and split/evict pressure" {
+    // 3 low64_preserved FPRs so b0 can define s, w_in, and w_pass without
+    // evacuating s on def_reg(w_pass), while still leaving zero full-width
+    // preserved FPRs across the call in b1.
+    let env = iont_low64_env(3, 3)
+    let kinds: [RaKind; 2] = [.Ion, .Fast]
+
+    // 1. Wide vector (live-through + used in loop) and scalar spanning a loop with an ordinary call.
+    let fl = RaFunc.new()
+    let s = fl.new_vreg(.Float, 1)
+    let w_in = fl.new_vreg(.Float, 2)
+    let w_pass = fl.new_vreg(.Float, 2)
+    let _ = fl.push_inst([Operand.def_reg(s)], 0, 0)
+    let _ = fl.push_inst([Operand.def_reg(w_in)], 0, 0)
+    let _ = fl.push_inst([Operand.def_reg(w_pass)], 0, 0)
+    let _ = fl.push_inst([], RA_INST_BRANCH, 0)
+    iont_push_block(mut fl, 0, 4, [], [1], [[]], 0, false)
+
+    let _ = fl.push_inst([Operand.use_reg(s), Operand.use_reg(w_in)], 0, 0)
+    let _ = fl.push_inst([], RA_INST_CALL, 0)
+    let _ = fl.push_inst([Operand.use_reg(s), Operand.use_reg(w_in)], 0, 0)
+    let _ = fl.push_inst([], RA_INST_BRANCH, 0)
+    iont_push_block(mut fl, 4, 8, [], [1, 2], [[], []], 1, false)
+
+    let _ = fl.push_inst([Operand.use_reg(s), Operand.use_reg(w_pass)], RA_INST_RET, 0)
+    iont_push_block(mut fl, 8, 9, [], [], [], 0, false)
+
+    for kind in kinds[0..2] {
+        let .Some(r) = iont_run_kind(fl, env, kind) else {
+            assert false
+            continue
+        }
+        let (w_sp, w_rl) = iont_count_stack_edits_for_units(r, 2)
+        assert w_sp >= 2 && w_rl >= 2
+        if kind == .Ion {
+            let (s_sp, s_rl) = iont_count_stack_edits_for_units(r, 1)
+            assert s_sp == 0 && s_rl == 0
+            assert r.allocs[0] == r.allocs[3] && r.allocs[3] == r.allocs[5] && r.allocs[5] == r.allocs[7]
+        }
+    }
+    // Also verify tight 2-FPR pressure (forces b0 evacuation on the 3rd def) passes check_alloc.
+    let env_tight = iont_low64_env(2, 2)
+    for kind in kinds[0..2] {
+        let .Some(r) = iont_run_kind(fl, env_tight, kind) else {
+            assert false
+            continue
+        }
+        let (w_sp, w_rl) = iont_count_stack_edits_for_units(r, 2)
+        assert w_sp >= 2 && w_rl >= 2
+        if kind == .Ion {
+            assert r.allocs[3] == r.allocs[5]
+            for i in 4..9 {
+                for e in r.before_edits[i].view_of() {
+                    assert !(e.units == 1 && (e.from.is_stack() || e.to.is_stack()))
+                }
+                for e in r.after_edits[i].view_of() {
+                    assert !(e.units == 1 && (e.from.is_stack() || e.to.is_stack()))
+                }
+            }
+        }
+    }
+
+    // 2. Split/evict: wide vector used heavily in a call-free hot block, crossing a
+    //    cold call block, with competing scalars and a second wide vector (1 low64 FPR + 1 caller FPR).
+    let env_sp = iont_low64_env(2, 1)
+    let c_clob = iont_caller_clobber(env_sp)
+    let fs = RaFunc.new()
+    let cid = fs.intern_clobber(c_clob)
+    let ws = fs.new_vreg(.Float, 2)
+    let sc0 = fs.new_vreg(.Float, 1)
+    let _ = fs.push_inst([Operand.def_reg(ws)], 0, 0)
+    let _ = fs.push_inst([Operand.def_reg(sc0)], 0, 0)
+    let _ = fs.push_inst([], RA_INST_BRANCH, 0)
+    iont_push_block(mut fs, 0, 3, [], [1, 2], [[], []], 0, false)
+
+    // b1: hot call-free loop using ws and sc0 repeatedly (plus local pressure).
+    let t0 = fs.new_vreg(.Float, 1)
+    let _ = fs.push_inst([Operand.def_reg(t0), Operand.use_reg(sc0)], 0, 0)
+    let _ = fs.push_inst([Operand.use_reg(ws), Operand.use_reg(t0)], 0, 0)
+    let _ = fs.push_inst([Operand.use_reg(ws), Operand.use_reg(sc0)], 0, 0)
+    let _ = fs.push_inst([], RA_INST_BRANCH, 0)
+    iont_push_block(mut fs, 3, 7, [], [1, 3], [[], []], 2, false)
+
+    // b2: cold block with ordinary call (kills ws in low64_preserved, keeps sc0).
+    let _ = fs.push_inst([], RA_INST_CALL, cid)
+    let _ = fs.push_inst([Operand.use_reg(sc0)], 0, 0)
+    let _ = fs.push_inst([], RA_INST_BRANCH, 0)
+    iont_push_block(mut fs, 7, 10, [], [3], [[]], 0, true)
+
+    // b3: join using both ws and sc0.
+    let _ = fs.push_inst([Operand.use_reg(ws), Operand.use_reg(sc0)], RA_INST_RET, 0)
+    iont_push_block(mut fs, 10, 11, [], [], [], 0, false)
+
+    for kind in kinds[0..2] {
+        assert iont_run_kind(fs, env_sp, kind) is .Some(_)
+    }
+}

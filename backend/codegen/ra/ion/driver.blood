@@ -172,6 +172,7 @@ priv struct IonVregMeta {
     can_remat: Vec<bool>,
     max_u_u8: u8,
     has_hi_preg: bool = true,
+    has_low64: bool,
 }
 
 priv struct IonHints {

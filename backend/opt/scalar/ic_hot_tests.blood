@@ -384,7 +384,7 @@ b2(v20: i64):
     check_equiv(src, "latch_exit_7_direct", latch_in, ic_only)?
     check_equiv(src, "bwc_carry_and", bwc_in, ic_only)?
 
-    // Full O2 pipeline (cached FlowGraph -> ic_memo_set_preds_from_flow).
+    // Full O2 pipeline (cached FlowGraph -> borrowed flow preds).
     let o2 = Options.for_level(.O2)
     check_equiv(src, "latch_exit_8", latch_in, o2)?
     check_equiv(src, "latch_exit_7_direct", latch_in, o2)?
@@ -839,4 +839,116 @@ test "ic_inst_may_fold agrees with ic_op_never_folds across all ops" {
     f.insts[probe_idx].c = 0
     let p0 = f.insts[probe_idx]
     assert ic_ptradd_may_fold(f.val_def.view_of(), f.insts.view_of(), p0)
+}
+
+test "run_instcombine_cached does not leak flow preds across swapped scratch and cache pairs" {
+    let src = r#"
+module "ic_pred_pair_swap"
+fn external @f1 (i1) -> i64 {
+b0(v0: i1):
+  v1: i64 = iconst 0
+  v2: i64 = iconst 1
+  br_if v0, b1, b2
+b1():
+  jump b3(v1)
+b2():
+  jump b1
+b3(v3: i64):
+  v4: i64 = and v3, v2
+  ret v4
+}
+fn external @f2 (i1) -> i64 {
+b0(v0: i1):
+  v1: i64 = iconst 0
+  v2: i64 = iconst 1
+  br_if v0, b1, b2
+b1():
+  jump b3(v1)
+b2():
+  jump b3(v2)
+b3(v3: i64):
+  v4: i64 = and v3, v2
+  ret v4
+}
+"#
+    let m = backend.ir.parse_module(src)?
+    backend.ir.verify_module(m)?
+    let .Some(f1_id) = m.find_func("f1") else {
+        assert false
+        return
+    }
+    let .Some(f2_id) = m.find_func("f2") else {
+        assert false
+        return
+    }
+    let b1_opt = std.mem.replace(mut m.funcs[f1_id.idx()].body, .None)
+    let b2_opt = std.mem.replace(mut m.funcs[f2_id.idx()].body, .None)
+    let .Some(f1) = b1_opt else {
+        assert false
+        return
+    }
+    let .Some(f2) = b2_opt else {
+        assert false
+        return
+    }
+
+    assert f1.blocks.len() == f2.blocks.len()
+    assert f1.edges.len() == f2.edges.len()
+    assert f1.cfg_epoch == f2.cfg_epoch
+
+    let ps1 = PassScratch.new()
+    let ac1 = AnalysisCache.new()
+    let ps2 = PassScratch.new()
+    let ac2 = AnalysisCache.new()
+
+    ac1.ensure_flow(f1)
+    ps1.sync_cs(mut ac1)
+    let ac1_off: Vec<u32> = []
+    for i in 0..ac1.flow.preds_off.len() { ac1_off.push(ac1.flow.preds_off[i]) }
+    let ac1_data: Vec<backend.ir.PredEdge> = []
+    for i in 0..ac1.flow.preds_data.len() { ac1_data.push(ac1.flow.preds_data[i]) }
+    assert ac1_off[4] - ac1_off[3] == 1
+
+    let out1 = run_instcombine_cached(m, mut f1, false, mut ac1, mut ps1.ic)
+    assert out1.changed
+    assert !ps1.ic.memo.preds_valid && !ps1.ic.memo.has_backedge
+    assert ac1.flow.preds_off.len() == ac1_off.len()
+    for i in 0..ac1_off.len() { assert ac1.flow.preds_off[i] == ac1_off[i] }
+    assert ac1.flow.preds_data.len() == ac1_data.len()
+    for i in 0..ac1_data.len() { assert ac1.flow.preds_data[i] == ac1_data[i] }
+    backend.ir.verify_func(m, f1)?
+
+    // Independently bind (ps2, ac2) on f2 (same nb, edges.len(), cfg_epoch;
+    // b3 has two incoming edges carrying 0 and 1, sharing edge 2 -> b3(0)).
+    ac2.ensure_flow(f2)
+    ps2.sync_cs(mut ac2)
+    assert ac1.gen == ac2.gen
+    let ac2_off: Vec<u32> = []
+    for i in 0..ac2.flow.preds_off.len() { ac2_off.push(ac2.flow.preds_off[i]) }
+    let ac2_data: Vec<backend.ir.PredEdge> = []
+    for i in 0..ac2.flow.preds_data.len() { ac2_data.push(ac2.flow.preds_data[i]) }
+    assert ac2_off[4] - ac2_off[3] == 2
+
+    // Swap ps1 onto ac2 and run instcombine on f2.
+    ps1.sync_cs(mut ac2)
+    let _ = run_instcombine_cached(m, mut f2, false, mut ac2, mut ps1.ic)
+    assert !ps1.ic.memo.preds_valid && !ps1.ic.memo.has_backedge
+    assert ac2.flow.preds_off.len() == ac2_off.len()
+    for i in 0..ac2_off.len() { assert ac2.flow.preds_off[i] == ac2_off[i] }
+    assert ac2.flow.preds_data.len() == ac2_data.len()
+    for i in 0..ac2_data.len() { assert ac2.flow.preds_data[i] == ac2_data[i] }
+    backend.ir.verify_func(m, f2)?
+
+    m.funcs[f1_id.idx()].body = .Some(move f1)
+    m.funcs[f2_id.idx()].body = .Some(move f2)
+    backend.ir.verify_module(m)?
+
+    let io = backend.interp.Options.default()
+    io.check_proofs = true
+    let a0 = eq_one(0)
+    let a1 = eq_one(1)
+    assert backend.interp.outcomes_equal_bits(backend.interp.run(m, f1_id, a0.view_of(), io), eq_ret1(backend.interp.RVal.from_u64(0)))
+    assert backend.interp.outcomes_equal_bits(backend.interp.run(m, f1_id, a1.view_of(), io), eq_ret1(backend.interp.RVal.from_u64(0)))
+    assert backend.interp.outcomes_equal_bits(backend.interp.run(m, f2_id, a0.view_of(), io), eq_ret1(backend.interp.RVal.from_u64(1)))
+    assert backend.interp.outcomes_equal_bits(backend.interp.run(m, f2_id, a1.view_of(), io), eq_ret1(backend.interp.RVal.from_u64(0)))
 }

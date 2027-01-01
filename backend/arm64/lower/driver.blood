@@ -369,7 +369,6 @@ priv fn a64_lo_init_state(
     ra.operands.reserve(est_mi * 3)
     ra.blocks.reserve(nb)
 
-    let has_vec128 = fn_abi.has_vec_arg || fn_abi.has_vec_ret
     let val_vreg = std.mem.replace(mut bufs.val_vreg, [])
     if val_vreg.len() < nv {
         val_vreg = Vec.filled<backend.codegen.VReg>(nv, backend.codegen.VReg.none())
@@ -388,16 +387,15 @@ priv fn a64_lo_init_state(
                 continue
             }
             a64_lo_check_ty(ty)?
-            if ty_is_vec128(ty) { has_vec128 = true }
             vv[vi] = ra.new_vreg(ty_reg_class(ty), ty_units(ty))
         }
     }
     bufs.val_vreg = move val_vreg
 
-    // AAPCS64 only preserves the low 64 bits of V8..V15 across calls; if this
-    // function contains any 128-bit vector, mark all FPRs clobbered by calls.
-    let clob_set = if has_vec128 { call_clobbers_all_fpr() } else { aapcs_call_clobbers() }
-    let call_clobber = ra.intern_clobber(clob_set)
+    // AAPCS64 preserves the low 64 bits of V8..V15 across calls; RegEnv.low64_preserved
+    // lets RA keep 1-unit scalars in D8..D15 while treating V8..V15 as clobbered for
+    // 2-unit (128-bit) vectors unless the call carries RA_INST_CALL_FULL_VEC.
+    let call_clobber = ra.intern_clobber(aapcs_call_clobbers())
     // Darwin ARM64 _tlv_get_addr preserves X1..X15, X19..X28, and Q0..Q31;
     // only X0, IP0 (X16), IP1 (X17), and LR (X30) (plus NZCV) are clobbered.
     let tlv_clobber: u16 = if spec.os == .Darwin {
@@ -473,7 +471,6 @@ priv fn a64_lo_init_state(
         has_va_start,
         has_dyn_alloca,
         has_returns_twice,
-        has_vec128,
         has_idx_ptradd,
     }
 }
@@ -1209,9 +1206,6 @@ priv fn a64_lo_lower_compact(
     sc.bufs = move bufs_out
 
     let ra_out = move lc.ra
-    if lc.has_vec128 {
-        ra_out.clobbers[lc.call_clobber.to_u64()] = call_clobbers_all_fpr()
-    }
     let minsts_out = move lc.minsts
     let locs_out = move lc.minst_loc
     a64_lo_compact_dce(mut ra_out, mut minsts_out, mut locs_out, mut sc.pure_safe)?
@@ -1252,7 +1246,6 @@ priv fn a64_lo_lower_compact(
         va_named_gp: fn_abi.num_gpr_args,
         va_named_fp: fn_abi.num_fpr_args,
         has_returns_twice: lc.has_returns_twice,
-        has_vec128: lc.has_vec128,
         opt_size: (fn_attrs & (backend.ir.FATTR_OPT_SIZE | backend.ir.FATTR_MIN_SIZE | backend.ir.FATTR_PGO_ZERO)) != 0,
         min_size: (fn_attrs & backend.ir.FATTR_MIN_SIZE) != 0,
         real_pgo: backend.ir.pgo_is_real(fn_attrs),

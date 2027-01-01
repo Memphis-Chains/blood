@@ -59,6 +59,24 @@ priv fn opt_splat_byte(byte_val: u64, nbytes: u64) -> u64 {
     r
 }
 
+/// Convert a signed inclusive bound `(is_lower, raw)` at the zero boundary
+/// into its exact unsigned inclusive bound for a scalar integer in `I1..=I64`:
+/// `x >=s 0` becomes `x <=u smax`, and `x <=s -1` becomes `x >=u smin`.
+@inline(always)
+priv fn opt_sign_zero_bound_as_unsigned(bound: (bool, u64), ty: backend.ir.Ty) -> Option<(bool, u64)> {
+    if !ty.is_int64_or_less() { return .None }
+    let mask = ty.mask64()
+    let cv = bound.1 & mask
+    let smax = mask >> 1
+    if bound.0 && cv == 0 {
+        return .Some((false, smax))
+    }
+    if !bound.0 && cv == mask {
+        return .Some((true, mask ^ smax))
+    }
+    .None
+}
+
 @derive(Copy, Eq, Show)
 priv struct PrvLimit {
     smin: i64,
