@@ -455,15 +455,29 @@ priv fn verb_flags(spec: VerbSpec) -> Vec<FlagSpec> {
     out
 }
 
-/// Refuse a repeated `FlagArity.Once` value flag. Build's `--lto`, `--pgo` and `--opt` keep
+/// Refuse a repeated `FlagArity.Once` value or optional-value flag (counting both bare and `=VAL`
+/// spellings of `OptionalValue` via `split.ordered`). Build's `--lto`, `--pgo` and `--opt` keep
 /// their custom repeat checks and messages.
 priv fn check_once_value_flags(verb: str, specs: Vec<FlagSpec>, split: SplitFlags) fails { CliError } {
     let repeated_idx: Option<u64> = Option.None
     for i in 0..specs.len() {
         let sp = specs[i]
-        if !(sp.kind is FlagKind.Value && sp.arity is FlagArity.Once) { continue }
+        if !(sp.arity is FlagArity.Once) { continue }
         if verb == "build" && (sp.name == "--lto" || sp.name == "--pgo" || sp.name == "--opt") { continue }
-        if split.repeats.lookup(sp.name) is Option.Some(vals) && vals.len() > 1u64 {
+        let repeated = match sp.kind {
+            FlagKind.Value => {
+                split.repeats.lookup(sp.name) is Option.Some(vals) && vals.len() > 1u64
+            }
+            FlagKind.OptionalValue => {
+                let count = 0u64
+                for (key, _) in split.ordered {
+                    if key == sp.name { count += 1u64 }
+                }
+                count > 1u64
+            }
+            FlagKind.Switch => false
+        }
+        if repeated {
             repeated_idx = Option.Some(i)
             break
         }
@@ -2354,31 +2368,17 @@ priv fn parse_symbols_mode(
     verb: str,
     split: SplitFlags,
 ) -> compiler.SymbolsMode fails { CliError } {
-    let seen = false
-    let mode = compiler.SymbolsMode.Off
-    for (key, val) in split.ordered {
-        if key != "--symbols" { continue }
-        if seen {
-            fail CliError.BadOperand {
-                verb: verb.clone(),
-                arg: "--symbols",
-                want: "only one --symbols flag (cannot repeat)",
-                refusal: true,
-            }
-        }
-        seen = true
-        mode = match val {
-            Option.None => compiler.SymbolsMode.Full
-            Option.Some(raw) => match raw {
-                "lines" => compiler.SymbolsMode.Lines
-                "full" => compiler.SymbolsMode.Full
-                _ => fail CliError.BadOperand {
-                    verb: verb.clone(), arg: raw.clone(), want: "lines or full",
-                }
+    if split.values.lookup("--symbols") is Option.Some(raw) {
+        return match raw {
+            "lines" => compiler.SymbolsMode.Lines
+            "full" => compiler.SymbolsMode.Full
+            _ => fail CliError.BadOperand {
+                verb: verb.clone(), arg: raw.clone(), want: "lines or full",
             }
         }
     }
-    mode
+    if split.switches.contains("--symbols") { return compiler.SymbolsMode.Full }
+    compiler.SymbolsMode.Off
 }
 
 priv fn trap_mode_name(trap: compiler.TrapMode) -> str {

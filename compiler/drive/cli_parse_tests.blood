@@ -3338,11 +3338,17 @@ test "cli_parse: every verb except pkg and test refuses repeated Once value flag
         let spec = VERB_SPECS[i]
         if spec.kind is CommandVerb.Pkg | CommandVerb.Test { continue }
         for sp in verb_flags(spec) {
-            if !(sp.kind is FlagKind.Value && sp.arity is FlagArity.Once) { continue }
+            if !(sp.kind is FlagKind.Value | FlagKind.OptionalValue) { continue }
+            if !(sp.arity is FlagArity.Once) { continue }
             if spec.verb == "build" && (sp.name == "--lto" || sp.name == "--pgo" || sp.name == "--opt") { continue }
             let flag = sp.name.clone()
+            let argv: Vec<str> = if sp.kind is FlagKind.OptionalValue {
+                [spec.verb.clone(), flag.clone(), "$flag=a"]
+            } else {
+                [spec.verb.clone(), flag.clone(), "a", flag, "b"]
+            }
             let err = try {
-                let _ = pa([spec.verb.clone(), flag.clone(), "a", flag, "b"])?
+                let _ = pa(argv)?
                 Option.None<CliError>
             } catch {
                 e => Option.Some(e)
