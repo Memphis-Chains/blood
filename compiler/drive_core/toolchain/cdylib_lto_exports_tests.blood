@@ -440,8 +440,6 @@ Package {
         let resolved = pkg_native_link(mut disk, ws, "app/lib.blood", host.triple())?
         assert resolved.exports == ["exported_c_fn"]
         let spec = blood.emit.native_link_from_spec(move resolved)
-        let merged: Vec<str> = ["blood_exported"]
-        for sym in spec.exports { merged.push(sym.clone()) }
 
         let apple = link_is_apple(host)
         let out_lib = if apple { "$dir/libapp.dylib" } else { "$dir/libapp.so" }
@@ -452,7 +450,7 @@ Package {
             purpose: EmitPurpose.Test,
             target: host,
             kind: LinkKind.CDylib,
-            export_symbols: .Some(merged),
+            export_symbols: .Some(["blood_exported"]),
             native_exports: spec.exports.clone(),
         }
         let (receipt, _) = blood.emit.link_package(plan, spec, "$dir/objs", cc, cc_id, mut disk)?
@@ -496,5 +494,52 @@ int main(int argc, char **argv) {
         assert exit_code(host_built.status) == 0
         let .Some(ran) = clte_run(["$dir/host", out_lib]) else { assert false; return }
         assert exit_code(ran.status) == 0
+
+        // Direct link_objects_with refuses invalid and --rt-prefix-colliding native_exports.
+        let ext = if apple { "dylib" } else { "so" }
+        for (tag, sym, pfx) in [("bad", "bad;sym", ""), ("hook", "myrt_thread_enter", "myrt")] {
+            let bad_out = "$dir/librefuse_$tag.$ext"
+            let bad_plan = LinkPlan {
+                objects: ["$dir/blood_stub.o"], out_path: bad_out.clone(), purpose: EmitPurpose.Test,
+                target: host, kind: LinkKind.CDylib, export_symbols: .Some(["blood_exported"]),
+                native_exports: [sym.clone()], rt_prefix: pfx.clone(),
+            }
+            let msg = try { let _ = link_objects_with(bad_plan, LinkInputs {}, cc)?; "" } catch {
+                LinkFault.Cc { stderr, .. } => stderr
+                _ => ?
+            }
+            assert msg.contains("Link.exports") && msg.contains(sym)
+            assert !std.os.exists(bad_out)?
+        }
+
+        // ELF pre-publish check fails closed on misspelled, hidden, and static-archive-only names.
+        if !apple {
+            std.sys.write_text("$dir/arch.c", "int arch_only_fn(void) { return 11; }\n")?
+            std.sys.write_text(
+                "$dir/neg.c",
+                "int arch_only_fn(void);\n__attribute__((visibility(\"hidden\"))) int vis_hidden_fn(void) { return 12; }\nint use_arch(void) { return arch_only_fn(); }\n",
+            )?
+            for stem in ["arch", "neg"] {
+                let .Some(co) = clte_run([cc.clone(), "-c", "-O0", "-fPIC", "$dir/$stem.c", "-o", "$dir/$stem.o"]) else { assert false; return }
+                assert exit_code(co.status) == 0
+            }
+            let .Some(ar_out) = clte_run(["ar", "rcs", "$dir/libarch.a", "$dir/arch.o"]) else { assert false; return }
+            assert exit_code(ar_out.status) == 0
+            let neg_in = LinkInputs { native_objs: ["$dir/neg.o"], lib_dirs: [dir.clone()], libs: ["arch"] }
+            for sym in ["no_such_c_fn", "vis_hidden_fn", "arch_only_fn"] {
+                let bad_out = "$dir/libneg_$sym.so"
+                let bad_plan = LinkPlan {
+                    objects: ["$dir/blood_stub.o"], out_path: bad_out.clone(), purpose: EmitPurpose.Test,
+                    target: host, kind: LinkKind.CDylib, export_symbols: .Some(["blood_exported", "use_arch"]),
+                    native_exports: [sym.clone()],
+                }
+                let msg = try { let _ = link_objects_with(bad_plan, neg_in, cc)?; "" } catch {
+                    LinkFault.Cc { stderr, .. } => stderr
+                    _ => ?
+                }
+                assert msg.contains("Link.exports") && msg.contains(sym)
+                assert !std.os.exists(bad_out)?
+            }
+        }
     }
 }

@@ -309,7 +309,7 @@ priv enum LinkExportScope {
 /// `from` added to `into`, its paths resolved under the package at `dir` and each flag, library
 /// and framework named once. Its sources, include dirs and `c_flags` also join `dir`'s own
 /// `NativeUnitGroup`, so they compile that package's sources and no other's. `from.exports` is
-/// merged (sorted and unique) only when `export_scope` is `.Root`.
+/// appended only when `export_scope` is `.Root` (sorted and deduplicated once in `resolve_scoped`).
 priv fn pkg_link_add(mut disk: Disk, mut into: LinkSpec, from: LinkSpec, root: str, dir: str, name: str, package_cache: Option<str>, export_scope: LinkExportScope) needs { std.os.Libc } fails { WorkspaceFault } {
     let (phys_root, phys_dir) = pkg_link_validate_spec(mut disk, from, root, dir, package_cache)?
     let at: u64 = for k in 0..into.units.len() { if into.units[k].pkg == dir { break k } } else { into.units.len() }
@@ -343,11 +343,8 @@ priv fn pkg_link_add(mut disk: Disk, mut into: LinkSpec, from: LinkSpec, root: s
     for x in from.ld_flags {
         into.ld_flags.push(pkg_flag_at(phys_root, phys_dir, x))
     }
-    if export_scope is .Root && from.exports.len() > 0 {
-        let seen = Set.new<str>()
-        for x in into.exports { let _ = seen.insert_str_view(x) }
-        for x in from.exports { let _ = seen.insert_str_view(x) }
-        into.exports = blood.sorted<str>(seen.items_view())
+    if export_scope is .Root {
+        for x in from.exports { into.exports.push(x.clone()) }
     }
 }
 
@@ -947,6 +944,9 @@ priv fn PkgNativeResolver.resolve_scoped(mut r: PkgNativeResolver, mut disk: Dis
             }
         }
         out.native_callbacks = lock_names_sorted(cb_raw)
+    }
+    if out.exports.len() > 1 {
+        out.exports = lock_names_sorted(out.exports)
     }
     if os is .Windows && !takes_tests {
         out.win_res = pkg_win_res_for_home(mut disk, r.found[home], r.clean, r.vouched, r.package_cache)?

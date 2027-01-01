@@ -1029,16 +1029,6 @@ priv fn qv2_binary_archived(
     }
 }
 
-/// Merge a `CDylib`'s Blood `@export` C symbol names with the root package's `Link.exports`,
-/// sorted and deduplicated.
-priv fn merge_cdylib_export_symbols(blood_exports: Vec<str>, native_exports: Vec<str>) -> Vec<str> {
-    if native_exports.len() == 0 { return blood_exports.clone() }
-    let seen = Set.new<str>()
-    for sym in blood_exports { let _ = seen.insert_str_view(sym) }
-    for sym in native_exports { let _ = seen.insert_str_view(sym) }
-    blood.sorted<str>(seen.items_view())
-}
-
 /// IR has its own report in both terminal and JSON formats.
 enum Artifacts { Built { text: str }, Ir(blood.emit.EmitIrReport) }
 
@@ -1757,7 +1747,8 @@ fn qv2_artifacts(
             .None
         }
         let library = qv2_target_program(prog, env.shape.kind)
-        let is_wasm = (try blood.drive_core.Target.parse_or_host(triple)).ok() is Option.Some(pt) && pt.is_wasm()
+        let parsed_target = (try blood.drive_core.Target.parse_or_host(triple)).ok()
+        let is_wasm = parsed_target is Option.Some(pt) && pt.is_wasm()
         let native_spec: blood.emit.NativeLinkSpec = if is_wasm {
             let reached = qv2_reached_packages(link, env.program.pkgs, env.program.names)
             build_product_reach(mut product, reached)
@@ -1775,22 +1766,14 @@ fn qv2_artifacts(
         }
         let built = V2Root { product: root.product, name: root.name.clone(), native: native_spec, path: root.path.clone() }
         let export_symbols: Option<Vec<str>> = if blood.drive_core.link_is_library(env.shape.kind) {
-            let blood_exports = qv2_export_symbols(mut cs, env.shape.exports)?
-            let merged = if env.shape.kind is blood.drive_core.LinkKind.CDylib {
-                if !is_wasm && blood.drive_core.rt_prefix_effective(rt_prefix) != "" {
-                    let hooks = blood.drive_core.cdylib_host_hooks_for(rt_prefix)
-                    for sym in built.native.exports {
-                        if hooks.contains(sym) {
-                            fail HostRefusal { text: "${root.name}: Link.exports symbol `$sym` collides with --rt-prefix `$rt_prefix` embedding-runtime hook" }
-                        }
-                    }
-                }
-                merge_cdylib_export_symbols(blood_exports, built.native.exports)
-            } else {
-                blood_exports
+            if env.shape.kind is blood.drive_core.LinkKind.CDylib
+                && parsed_target is Option.Some(pt)
+                && blood.drive_core.cdylib_native_export_refusal(built.native.exports, rt_prefix, pt) is .Some(why)
+            {
+                fail HostRefusal { text: "${root.name}: $why" }
             }
-            .Some(merged)
-        } else { .None }
+            Option.Some { value: qv2_export_symbols(mut cs, env.shape.exports)? }
+        } else { Option.None }
         blood.drive_core.advance_span(mut prof, mut phase, .NominalLabels)
         let raw_labels = prof_nominal_raw(prof_nominal_defs_from_session(mut cs, library), library)
         let nominal_labels = try { prof_nominal_canonical(library, raw_labels)? } catch {

@@ -958,6 +958,7 @@ Package {
         links: [
             Link { c_sources: ["app.c"] }
             Link { target: "linux", exports: ["z_fn", "a_fn", "z_fn"] }
+            Link { target: "linux", exports: ["m_fn", "a_fn"] }
             Link { target: "macos", exports: ["mac_only"] }
         ]
     }
@@ -967,7 +968,7 @@ Package {
         pkg_test_put(mut d, "ws/app/lib.blood", "namespace app\npub fn ok() -> u32 { 2 }\n")?
 
         let lin = pkg_native_link(mut d, "ws", "app/lib.blood", "linux-x64")?
-        assert lin.exports == ["a_fn", "z_fn"]
+        assert lin.exports == ["a_fn", "m_fn", "z_fn"]
         assert lin.units.len() == 2
         let saw_app = false
         let saw_dep = false

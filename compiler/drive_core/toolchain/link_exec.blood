@@ -973,8 +973,12 @@ priv fn link_objects_staged(
         .None => Option.None,
     }
     if plan.kind is LinkKind.CDylib {
-        if elf { write_rsp_exclusive(scratch.ver, cdylib_elf_version_script_prefixed(plan.export_symbols.clone(), plan.rt_prefix, target))? }
-        else if apple && plan.export_symbols is Option.Some(exports) { write_rsp_exclusive(scratch.ver, cdylib_apple_export_list_for(exports, plan.rt_prefix))? }
+        if cdylib_native_export_refusal(plan.native_exports, plan.rt_prefix, target) is .Some(stderr) {
+            fail LinkFault.Cc { at: "link ${plan.out_path}", exit: 1u32, stderr }
+        }
+        let exports = cdylib_plan_export_symbols(plan)
+        if elf { write_rsp_exclusive(scratch.ver, cdylib_elf_version_script_prefixed(exports, plan.rt_prefix, target))? }
+        else if apple && exports is Option.Some(list) { write_rsp_exclusive(scratch.ver, cdylib_apple_export_list_for(list, plan.rt_prefix))? }
     }
     if link_symbol_order_text_for(linked, eff_inputs.ld_flags, lld, linked.knobs) is Option.Some(order_text) {
         write_rsp_exclusive(link_symbol_order_path(scratch.ver), order_text)?
@@ -1126,6 +1130,9 @@ priv fn link_objects_staged(
             warnings.push(msg)
         }
     }
+    if elf && plan.kind is LinkKind.CDylib && plan.native_exports.len() > 0 {
+        link_verify_elf_native_exports(link_out, plan.out_path, plan.native_exports, plan.rt_prefix)?
+    }
     link_publish(plan, LinkScratch {
         rsp: scratch.rsp.clone(),
         tmp: link_out,
@@ -1141,6 +1148,84 @@ priv fn link_objects_staged(
         objects: plan.objects.len() + native_count,
         link_ms,
         warnings,
+    }
+}
+
+/// Verify every root `Link.exports` symbol reached a staged ELF64 `CDylib`'s `DT_GNU_HASH`
+/// dynamic symbol table before publishing. ELF links pass `--undefined-version` and
+/// `--exclude-libs,ALL`, so misspelled, hidden, or archive-only names would otherwise link
+/// cleanly and return NULL from `dlsym`.
+priv fn link_verify_elf_native_exports(
+    path: str, out_path: str, native_exports: Vec<str>, rt_prefix: str,
+) needs { std.os.Libc } fails { LinkFault } {
+    let names = cdylib_native_exports(native_exports, rt_prefix)
+    if names.len() == 0 { return }
+    let at = "link $out_path"
+    let fd: std.os.Fd = try { std.os.open(path, tc_regular_open_flags(), 0)? } catch {
+        std.os.Errno { code } => fail LinkFault.Cc {
+            at, exit: 1u32,
+            stderr: "cannot verify Link.exports: failed to open staged ELF output (errno $code)",
+        }
+    }
+    defer { std.os.close_quiet(move fd) }
+    let st: std.sys.CStat = try { fd.fstat()? } catch {
+        std.os.Errno { code } => fail LinkFault.Cc {
+            at, exit: 1u32,
+            stderr: "cannot verify Link.exports: failed to stat staged ELF output (errno $code)",
+        }
+    }
+    let raw_len = std.sys.stat_size(st)
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) || raw_len < 64 {
+        fail LinkFault.Cc {
+            at, exit: 1u32,
+            stderr: "cannot verify Link.exports: staged output is not a valid ELF64 regular file",
+        }
+    }
+    let map: std.ReadMap = try { std.os.mmap_ro_fd(fd.borrow(), raw_len.to_u64())? } catch {
+        std.os.Errno { code } => fail LinkFault.Cc {
+            at, exit: 1u32,
+            stderr: "cannot verify Link.exports: failed to map staged ELF output (errno $code)",
+        }
+    }
+    let err: Option<str> = {
+        let bytes = map.view_of()
+        match binfmt.parse_elf64(bytes) {
+            .Some(file) if file.ehdr.e_type == binfmt.ET_DYN && file.ehdr.e_version == 1u32 => {
+                match binfmt.exports_dynamic_symbols(bytes, file, names.view_of()) {
+                    .Some(true) => .None
+                    .Some(false) => {
+                        let missing: Vec<str> = []
+                        let unreadable = for i in 0u64..names.len() {
+                            match binfmt.exports_dynamic_symbols(bytes, file, names.view_of()[i..i + 1u64]) {
+                                .Some(true) => ()
+                                .Some(false) => missing.push(names[i].clone())
+                                .None => break true
+                            }
+                        } else { false }
+                        if unreadable || missing.len() == 0 {
+                            .Some("cannot verify Link.exports: unreadable ELF64 DT_GNU_HASH dynamic symbol table")
+                        } else {
+                            let joined = std.text.join(missing, ", ")
+                            .Some("Link.exports symbol(s) missing from ELF dynamic symbol table: $joined (check spelling, default visibility, and that each symbol is defined in root c_sources rather than a static archive)")
+                        }
+                    }
+                    .None => .Some("cannot verify Link.exports: missing or unreadable ELF64 DT_GNU_HASH dynamic symbol table")
+                }
+            }
+            _ => .Some("cannot verify Link.exports: staged output is not an ELF64 ET_DYN shared object")
+        }
+    }
+    let close_err: Option<i32> = try { std.ReadMap.close(move map)?; .None } catch {
+        std.os.Errno { code } => .Some(code)
+    }
+    if err is .Some(stderr) {
+        fail LinkFault.Cc { at, exit: 1u32, stderr }
+    }
+    if close_err is .Some(code) {
+        fail LinkFault.Cc {
+            at, exit: 1u32,
+            stderr: "cannot verify Link.exports: failed to unmap staged ELF output (errno $code)",
+        }
     }
 }
 

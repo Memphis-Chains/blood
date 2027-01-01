@@ -2362,11 +2362,30 @@ test "cdylib native_exports emits COFF /EXPORT and Wasm --export cleanly and joi
         assert !link_wasm_argv(wexe, LinkInputs {}, "r.rsp", "r.tmp").contains("--export=a_c")
     }
 
-    let merged: Vec<str> = ["a_c", "blood_fn", "z_c"]
-    let elf_ver = cdylib_elf_version_script_prefixed(.Some(merged.clone()), "myrt", LINUX_X64)
-    assert elf_ver.contains("    \"a_c\";\n") && elf_ver.contains("    \"myrt_thread_enter\";\n")
+    let sep_plan = LinkPlan {
+        objects: ["lib.o"],
+        out_path: "out/libfoo.so",
+        kind: LinkKind.CDylib,
+        export_symbols: .Some(["blood_fn"]),
+        native_exports: ["z_c", "a_c", "z_c"],
+        rt_prefix: "myrt",
+        target: LINUX_X64,
+    }
+    let merged = cdylib_plan_export_symbols(sep_plan)
+    let elf_ver = cdylib_elf_version_script_prefixed(merged, "myrt", LINUX_X64)
+    assert elf_ver.contains("    \"a_c\";\n") && elf_ver.contains("    \"blood_fn\";\n")
+    assert elf_ver.contains("    \"z_c\";\n") && elf_ver.contains("    \"myrt_thread_enter\";\n")
     assert !elf_ver.contains("    \"blood_thread_enter\";\n")
-    let mac_list = cdylib_apple_export_list_for(merged, "myrt")
-    assert mac_list.contains("_a_c\n") && mac_list.contains("_myrt_thread_enter\n")
-    assert !mac_list.contains("_blood_thread_enter\n")
+    let .Some(mac_syms) = merged else { assert false; return }
+    let mac_list = cdylib_apple_export_list_for(mac_syms, "myrt")
+    assert mac_list.contains("_a_c\n") && mac_list.contains("_blood_fn\n") && mac_list.contains("_z_c\n")
+    assert mac_list.contains("_myrt_thread_enter\n") && !mac_list.contains("_blood_thread_enter\n")
+    let fallback_plan = LinkPlan { objects: ["lib.o"], out_path: "out/libfoo.so", kind: LinkKind.CDylib, native_exports: ["a_c"], target: LINUX_X64 }
+    assert cdylib_plan_export_symbols(fallback_plan) is .None
+
+    assert cdylib_native_export_refusal(["a_c", "_ok_2"], "myrt", LINUX_X64) is .None
+    assert cdylib_native_export_refusal(["bad;sym"], "", LINUX_X64) is .Some(e) && e.contains("bad;sym")
+    assert cdylib_native_export_refusal(["myrt_thread_enter"], "myrt", LINUX_X64) is .Some(e) && e.contains("--rt-prefix")
+    assert cdylib_native_export_refusal(["myrt_thread_enter"], "blood", LINUX_X64) is .None
+    assert cdylib_native_export_refusal(["myrt_thread_enter"], "myrt", WASM32_UNKNOWN) is .None
 }

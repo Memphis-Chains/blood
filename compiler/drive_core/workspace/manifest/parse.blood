@@ -144,8 +144,9 @@ pub struct LinkSpec {
     lib_dirs: Vec<str> = []
     frameworks: Vec<str> = []
     ld_flags: Vec<str> = []
-    /// C symbol names from this package's native link to export from a `--emit cdylib` library.
-    /// Only the entry (root) package's `exports` are kept when resolving an ordinary link.
+    /// Default-visibility C symbol names from this package's `c_sources` to export from a
+    /// `--emit cdylib` library (not static archives on ELF due to `--exclude-libs,ALL`). Only the
+    /// entry (root) package's `exports` are kept on ordinary links; missing or hidden names fail.
     pub exports: Vec<str> = []
     units: Vec<NativeUnitGroup> = []
     /// Packages whose FFI symbols this link checked, including those with no C sources.
