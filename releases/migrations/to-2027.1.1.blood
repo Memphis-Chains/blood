@@ -31,6 +31,10 @@
 //   `std.Vec.filter`, `std.Vec.find_index`, `std.Vec.any`, `std.Vec.all`,
 //   `std.Vec.find`, `std.Vec.count`, `std.slice.for_each`, and
 //   `std.Option.unwrap_or_else`.
+// - `@repr(C, union)` members and plain parameterized `test` parameters
+//   (including `[T; N]` and the leading `seed`) can no longer carry a
+//   range-refined unsigned integer. Store or accept the base unsigned integer
+//   (or `[u8; N]`) and check the refinement when reading or inside the test.
 
 Migration {
     schema_version: 1
