@@ -407,6 +407,110 @@ priv fn pat_path_crosses_linear_nominal(env: Env, s: State, path: Vec<VStep>, st
     false
 }
 
+/// The staged `PatternRoot` local when `place` names the whole root (or one whole split tuple
+/// column). Split tuples store column 0 in `d.root`, so an empty path has no whole-tuple root.
+priv fn pat_root_local(d: DecisionEnv, place: PatPlace) -> Option<u32> {
+    if place.local is Option.Some { return .None }
+    if place.path.len() == 0 {
+        if d.columns.len() == 0 { .Some(d.root) } else { .None }
+    } else if pat_find_col(d.columns, place.path, true) is .Some(ci) {
+        .Some(d.columns[ci].local)
+    } else {
+        .None
+    }
+}
+
+priv fn pat_root_is_apart_slot(s: State, d: DecisionEnv, place: PatPlace) -> bool {
+    let .Some(root_local) = pat_root_local(d, place) else { return false }
+    let rli = root_local.to_u64()
+    rli >= s.b.g.header.param_count.to_u64()
+        && rli < s.b.g.locals.rows.len()
+        && s.b.g.locals.rows[rli].role is blood.LocalRole.PatternRoot { exit: .ApartSlot }
+}
+
+/// Decides once per decision tree whether a staged `Apart` nominal `linear` enum root binds from
+/// its slot via lent-`view` tag switches, upgrading its `PatternExit` to `ApartSlot`. Every switch
+/// on that root in `pat_switch` reads `ApartSlot` directly so sibling subtrees never mix view and
+/// by-value switches on the same root.
+priv fn pat_try_mark_linear_slot_root(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    rows: Vec<DecisionRow>,
+    cases: Vec<PatCase>,
+    root_local: u32,
+    at: blood.Site,
+) fails { blood.Unsupported } {
+    let rli = root_local.to_u64()
+    if rli < s.b.g.header.param_count.to_u64() || rli >= s.b.g.locals.rows.len() { return }
+    if !(s.b.g.locals.rows[rli].role is blood.LocalRole.PatternRoot { exit: .Apart }) { return }
+    let root_ty = s.b.g.locals.rows[rli].ty
+    if !pat_view_is_enum(env, s.b.g.types, root_ty)
+        || !blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, root_ty)
+    {
+        return
+    }
+    let probe_opt: Option<PatTest> = .None
+    for row in rows {
+        let row_tag = false
+        for t in row.tests {
+            if pat_root_local(d, t.place) is .Some(tl) && tl == root_local {
+                if !(t.op is PatTestOp.Tag) || t.place.borrow || !(t.place.input is .Consume) {
+                    return
+                }
+                if !pat_view_is_enum(env, s.b.g.types, t.place.t)
+                    || !v_same_ty(env, s, t.place.t, root_ty)
+                {
+                    return
+                }
+                if probe_opt is .Some(prev) {
+                    if prev.place.path.len() != t.place.path.len()
+                        || !pat_prefix(prev.place.path, t.place.path)
+                    {
+                        return
+                    }
+                } else {
+                    probe_opt = .Some(t.clone())
+                }
+                row_tag = true
+            }
+        }
+        // Every row must test the root's tag (excludes refutable `let ... else` / `is` empty-test
+        // fallback rows, whose synthetic default block is not narrowed for 1-variant enums).
+        if !row_tag { return }
+    }
+    let .Some(probe) = probe_opt else { return }
+    if !pat_consume_can_slot_bind(env, mut s, d, rows, probe, cases, root_ty, at)? { return }
+    if !pat_switch_needs_slot_binds(env, mut s, rows, probe, root_ty, at)? { return }
+    let cur = s.b.g.locals.rows[rli]
+    let next = blood.cfg.CfgLocal {
+        role: blood.LocalRole.PatternRoot { exit: .ApartSlot },
+        ..cur
+    }
+    blood.put(mut s.b.g.locals, blood.Ordinal.of<blood.LocalId>(rli), next)
+        ?? fail missing(at, blood.Construct.Malformed)
+}
+
+priv fn pat_mark_linear_slot_roots(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    rows: Vec<DecisionRow>,
+    cases: Vec<PatCase>,
+) fails { blood.Unsupported } {
+    if d.borrow || s.b.is_dead() || pat_rows_have_guard(rows) { return }
+    let at = site(d.origin)
+    if d.columns.len() == 0 {
+        pat_try_mark_linear_slot_root(env, mut s, d, rows, cases, d.root, at)?
+        return
+    }
+    for col in d.columns {
+        if !col.borrow && col.input is .Consume {
+            pat_try_mark_linear_slot_root(env, mut s, d, rows, cases, col.local, at)?
+        }
+    }
+}
+
 /// Whether an unguarded consuming (`PatInput.Consume`) tag switch may bind from its staged
 /// `PatternRoot` local instead of a `PatCase` register: the switched place must be a whole,
 /// non-parameter enum `PatternRoot` (`Apart` if `linear`) disjoint from active `cases`; no arm
@@ -422,15 +526,8 @@ priv fn pat_consume_can_slot_bind(
     on_ty: blood.TyId,
     at: blood.Site,
 ) -> bool fails { blood.Unsupported } {
-    if probe.place.local is Option.Some { return false }
+    let .Some(root_local) = pat_root_local(d, probe.place) else { return false }
     let plen = probe.place.path.len()
-    let root_local: u32 = if plen == 0 {
-        d.root
-    } else if pat_find_col(d.columns, probe.place.path, true) is .Some(ci) {
-        d.columns[ci].local
-    } else {
-        return false
-    }
     let rli = root_local.to_u64()
     if rli < s.b.g.header.param_count.to_u64() || rli >= s.b.g.locals.rows.len() { return false }
     let blood.LocalRole.PatternRoot { exit } = s.b.g.locals.rows[rli].role else { return false }
@@ -519,9 +616,20 @@ priv fn pat_switch(
     let probe_borrow = d.borrow || probe.place.borrow
     let consumes = !probe_borrow && probe.place.input is .Consume
     let at = site(d.origin)
-    let slot_bind = tagged && !probe_borrow
-        && (!consumes || (!guarded && pat_consume_can_slot_bind(env, mut s, d, rows, probe, cases, probe.place.t, at)?))
-        && pat_switch_needs_slot_binds(env, mut s, rows, probe, probe.place.t, at)?
+    let slot_bind = if !tagged || probe_borrow {
+        false
+    } else if !consumes {
+        pat_switch_needs_slot_binds(env, mut s, rows, probe, probe.place.t, at)?
+    } else if guarded {
+        false
+    } else if pat_root_is_apart_slot(s, d, probe.place) {
+        true
+    } else if blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, probe.place.t) {
+        false
+    } else {
+        pat_consume_can_slot_bind(env, mut s, d, rows, probe, cases, probe.place.t, at)?
+            && pat_switch_needs_slot_binds(env, mut s, rows, probe, probe.place.t, at)?
+    }
     // A tag switch with no guard and no borrow reads through the switched values above it, but only
     // when the match consumes its scrutinee: a consumed root is emptied by the outer switch, so a
     // nested switch must read the value the outer one took. A viewed root is never emptied, and
@@ -665,6 +773,7 @@ priv fn pat_tree_rows(
     cases: Vec<PatCase>,
     mut fuel: u64,
 ) fails { blood.Rejected, blood.Unsupported } {
+    pat_mark_linear_slot_roots(env, mut s, d, rows, cases)?
     let tree_op = s.b.g.ops.rows.len()
     pat_tree_rows_from(env, mut s, d, tree_op, move rows, cases, mut fuel)?
 }

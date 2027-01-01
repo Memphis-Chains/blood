@@ -4401,8 +4401,12 @@ priv fn verify_bir_own_cfg_stats(
 @derive(Eq, Copy)
 priv enum SwitchMark { Unseen, NonLinear, Blocked }
 
-/// Monotone `has_lin`-only tracking of frame-owned, non-`linear` enum slots that may still hold a
-/// linear variant. `entry_may_lin` and `may_lin` start at `0` (except initialized entry slots in
+/// Monotone `has_lin`-only tracking of frame-owned enum slots that may still hold a linear
+/// variant. Nominal `linear` enum `BirSlotKind.Local` slots are marked `drop_only`: because BIR
+/// does not record `PatternRoot`, narrowing permits only plain, unconditional, non-reusing
+/// whole-slot drops on any such slot whose active variant has no linear field (`Return`,
+/// `Interrupt`, `Fill`, `Replace`, and `StoreWhole` remain strict). `entry_may_lin` and `may_lin`
+/// start at `0` (except initialized entry slots in
 /// block 0) and only move `0 -> 1` by bitwise OR across edges. A `Switch` edge clears its subject
 /// slot when every variant reaching that target has zero linear and zero unknown-linear fields.
 /// Because `ST_UNINIT` slots contribute `0`, joining a narrowed initialized edge with an

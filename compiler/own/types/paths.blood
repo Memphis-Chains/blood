@@ -715,7 +715,8 @@ priv fn collect_split_demanded(g: blood.cfg.Cfg, type_own: Vec<TypeOwn>, tree: O
 /// the root it is passed for: a `linear struct` a pattern takes apart (`opened_roots`) is its
 /// fields from there on, each a leaf of its own whether or not the pattern names it, so a field
 /// the pattern binds moves out, an owner it leaves under `..` drops, and a linear one it leaves is
-/// still owed. An opened linear enum (one variant, plain bits) has no leaf at all.
+/// still owed. An opened 1-variant plain-bits `linear enum` has no leaf at all; an opened
+/// `ApartSlot` cell-free `linear enum` splits into its variant fields like a plain enum.
 priv fn collect_demanded_leaves(ctx: DemandedLeafCtx, mut m: TypeMemo, mut tree: OwnPathTree, at: LeafPos, mut out: DemandedLeafOut) fails { blood.Unsupported } {
     let bi = blood.Ordinal.index(at.base)
     let refused = at.home == 0 && (blood.Ordinal.index(at.ty) >= ctx.type_own.len() || ctx.type_own[blood.Ordinal.index(at.ty)].kind_refused is Option.Some || ctx.type_own[blood.Ordinal.index(at.ty)].has_closure)
@@ -839,76 +840,29 @@ priv fn collect_demanded_leaves(ctx: DemandedLeafCtx, mut m: TypeMemo, mut tree:
 }
 
 /// Whether local `i` is a pattern root every way through its pattern takes apart, on the
-/// checker's word (`blood.PatternExit.Apart`, written on the local when the scrutinee was staged
+/// checker's word (`blood.PatternExit.Apart` or `ApartSlot`, written on the local by the checker
 /// there): the hidden local of an irrefutable destructure, or of a `match` whose every arm opens
 /// the value, whatever its arms test on the way. A pattern that can miss leaves the miss path
 /// holding the value, and an arm that binds it whole hands it on unopened.
 priv fn root_taken_apart(g: blood.cfg.Cfg, i: u64) -> bool {
     match g.locals.rows[i].role {
-        blood.LocalRole.PatternRoot { exit: blood.PatternExit.Apart } => true
+        blood.LocalRole.PatternRoot { exit: .Apart | .ApartSlot } => true
         _ => false
     }
 }
 
-@derive(Copy)
-priv enum RootSwitchKind { Unseen, ViewOnly, ByValue }
-
-/// Classifies each local by how `Term.Switch` reads its whole root: `ViewOnly` when every switch
-/// on it is a same-block `Lend` producing `TyNode.View` (unguarded consuming `slot_bind`), and
-/// `ByValue` if any switch reads it by value (such as a guarded match, which
-/// `live_narrowed_enum_roots` skips). Built lazily once per body when a `linear enum` root appears.
-priv fn collect_root_switches(g: blood.cfg.Cfg) -> Vec<RootSwitchKind> {
-    let nl = g.locals.rows.len()
-    let out = Vec.filled(nl, RootSwitchKind.Unseen)
-    for blk in g.blocks.rows {
-        let blood.cfg.Term.Switch { on, .. } = blk.term else { continue }
-        let def_op: Option<u64> = .None
-        for op in blk.ops {
-            let oi = blood.Ordinal.index(op)
-            if g.ops.rows[oi].defined_temp() is .Some(t) && t == on { def_op = .Some(oi) }
-        }
-        let .Some(oi) = def_op else { continue }
-        let oti = blood.Ordinal.index(g.temps.rows[blood.Ordinal.index(on)])
-        let is_view = oti < g.types.nodes.len() && g.types.nodes[oti] is blood.TyNode.View
-        let (site_opt, via_view): (Option<blood.cfg.UseId>, bool) = match g.ops.rows[oi] {
-            blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.Lend, args, .. }
-                if args.len() == 1 => match args[0] {
-                    blood.cfg.Arg.Site { site } => (.Some(site), is_view)
-                    blood.cfg.Arg.Temp => (.None, false)
-                }
-            blood.cfg.Op.Read { site, .. } => (.Some(site), false)
-            _ => (.None, false)
-        }
-        let .Some(site) = site_opt else { continue }
-        let p = g.place_view(g.use_site(site).place)
-        if p.steps.len() != 0 { continue }
-        let blood.cfg.Root.Local { local } = p.root else { continue }
-        let li = blood.Ordinal.index(local)
-        if li >= nl { continue }
-        if !via_view {
-            out[li] = .ByValue
-        } else if out[li] is .Unseen {
-            out[li] = .ViewOnly
-        }
-    }
-    out
-}
-
-/// Whether local `li` is an `Apart` pattern root whose nominal `linear` shell opens into its
-/// fields: every `linear struct`, every 1-variant plain-bits `linear enum`, and any cell-free
-/// `linear enum` switched solely through a lent `view` (`slot_bind`).
-priv fn linear_root_opens(
-    ctx: DomainCtx, mut m: TypeMemo, mut root_sw: Vec<RootSwitchKind>, li: u64,
-) -> bool {
-    if !root_taken_apart(ctx.g, li) { return false }
-    let ty = ctx.g.locals.rows[li].ty
-    let ti = blood.Ordinal.index(ty)
-    if ti >= ctx.type_own.len() { return false }
+/// Whether local `li` is a pattern root whose nominal `linear` shell opens into its fields: every
+/// `Apart` `linear struct`, every `Apart` 1-variant plain-bits `linear enum`, and every
+/// `ApartSlot` cell-free `linear enum` (whose decision tree chose lent-`view` slot binding across
+/// all switches on `li`).
+priv fn linear_root_opens(ctx: DomainCtx, mut m: TypeMemo, li: u64, ti: u64) -> bool {
+    let blood.LocalRole.PatternRoot { exit } = ctx.g.locals.rows[li].role else { return false }
+    if exit is blood.PatternExit.Whole || ti >= ctx.type_own.len() { return false }
     let tow = ctx.type_own[ti]
     if !tow.is_linear_nominal { return false }
     if tow.variant_count == 0 { return true }
+    let ty = ctx.g.locals.rows[li].ty
     if linear_bits_shell(ctx.grants, ctx.g.types, ctx.env, mut m, ty) { return true }
-    if ty_is_cell_enum(ctx.grants.def_hash, ctx.g.types, ctx.env, mut m, ty) { return false }
-    if root_sw.len() == 0 { root_sw = collect_root_switches(ctx.g) }
-    li < root_sw.len() && root_sw[li] is .ViewOnly
+    exit is blood.PatternExit.ApartSlot
+        && !ty_is_cell_enum(ctx.grants.def_hash, ctx.g.types, ctx.env, mut m, ty)
 }
