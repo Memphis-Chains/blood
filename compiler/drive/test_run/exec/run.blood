@@ -2893,6 +2893,19 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
             k2_save_failed_witnesses(h, r.choices)
         }
         k2_verdict_settle_pending_native(disk, mut h, mut r)
+        if portable_store_checks_hits(h.portable_verdicts) {
+            r.verdict_contradictions = portable_collect_contradictions(r)
+            if !r.verdict_contradictions.is_empty() {
+                for c in r.choices {
+                    if c.portable_expected_pass && !c.cached && c.refusal is .None
+                        && c.observation is .Some && k2_choice_cacheable(c)
+                        && !(k2_classify_choice(r, c, false, false) is .Passed)
+                    {
+                        h.extra_revoke_choices.push((c.id.clone(), c.name.clone()))
+                    }
+                }
+            }
+        }
         if h.verdicts is .On(store) {
             match store.access {
                 .RevokeOnly { no_cache } => k2_verdict_revoke_failed_choices(store.dir, store.runs_dir, r.choices, h.extra_revoke_choices, no_cache)
@@ -2904,18 +2917,18 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
                 .ReadOnly => ()
             }
         }
-        if portable_store_checks_hits(h.portable_verdicts) {
-            r.verdict_contradictions = portable_collect_contradictions(r.requested_engine, r.choices.view_of())
-        }
         if h.portable_verdicts.output is .Some(out_path)
             && r.verdict_contradictions.is_empty()
             && r.refusals.is_empty()
             && (!r.choices.is_empty() || !r.exclusions.is_empty())
-            && k2_live(owner, selection.plan.fence)
         {
-            let rows = portable_collect_rows(r.requested_engine, r.choices.view_of())
-            try { portable_verdicts_save(out_path, h.db, move rows)? } catch {
-                HostRefusal { text, .. } => k2_notice(mut r, "--verdicts-out", text)
+            if !k2_live(owner, selection.plan.fence) {
+                k2_notice(mut r, "--verdicts-out", "store head changed before saving portable verdicts")
+            } else {
+                let rows = portable_collect_rows(r)
+                try { portable_verdicts_save(out_path, h.db, move rows)? } catch {
+                    HostRefusal { text, .. } => k2_notice(mut r, "--verdicts-out", text)
+                }
             }
         }
         r.natives = match move h.verdicts { .Off => [], .On(store) => move store.rows }

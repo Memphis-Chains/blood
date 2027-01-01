@@ -3984,6 +3984,8 @@ test "cli_parse: portable verdict I/O flags validate combinations and bounds" {
     let refused: Vec<Vec<str>> = [
         ["test", "--verdicts-in="],
         ["test", "--verdicts-out="],
+        ["test", "--verdicts-in", "same.bin", "--verdicts-out", "same.bin"],
+        ["test", "--failed", "--verdicts-in", "i.bin"],
         ["test", "--verdicts-out", "o.bin", "--verdict-salt="],
         ["test", "--verdicts-in", "i.bin", "--verdict-spot-check", "5", "--verdict-spot-seed="],
         ["test", "--verdicts-in", "i.bin", "--verdict-spot-check", "101"],
@@ -4029,5 +4031,5 @@ test "cli_parse: portable verdict I/O flags validate combinations and bounds" {
         assert ok
     }
     let th = verb_help("test")
-    assert th.contains("--verdicts-in") && th.contains("--verdicts-out") && th.contains("BLOOD_REMOTE_CACHE=off") && th.contains("CONTRADICTION")
+    assert th.contains("--verdicts-in") && th.contains("--verdicts-out") && th.contains("skip execution") && th.contains("0-100") && th.contains("CONTRADICTION")
 }

@@ -29,11 +29,11 @@ priv enum ObjBackendSpec {
 /// `c_narrow_int_ext`, `c_bool_ext`) already reflected in `bytes_hex`, while binding the
 /// machine/container contract (including blank-triple host resolution and `Gnu` vs `Musl`).
 @derive(Eq, bind.Pack, Copy)
-pub struct ObjTargetAbi {
-    pub c_abi: compiler.CAbi
-    pub endian: compiler.Endian
-    pub obj_format: compiler.ObjFormat
-    pub env: compiler.ParsedEnv
+priv struct ObjTargetAbi {
+    priv c_abi: compiler.CAbi
+    priv endian: compiler.Endian
+    priv obj_format: compiler.ObjFormat
+    priv env: compiler.ParsedEnv
 }
 
 /// Allowlisted compile-time environment snapshot folded into [[ObjKeyBase]] and
@@ -90,8 +90,7 @@ priv fn emit_obj_target_abi_of(p: compiler.TargetProfile, env: compiler.ParsedEn
     ObjTargetAbi { c_abi: p.c_abi, endian: p.endian, obj_format: p.obj_format, env }
 }
 
-/// Resolve the canonical [[ObjTargetAbi]] for `triple`, or `None` when `triple` is unrecognized.
-pub fn emit_obj_target_abi(triple: str) -> Option<ObjTargetAbi> {
+priv fn emit_obj_target_abi(triple: str) -> Option<ObjTargetAbi> {
     if cc_target_resolved(triple) is .Some(pt) {
         return .Some(emit_obj_target_abi_of(pt.profile(), pt.env()))
     }
@@ -99,6 +98,11 @@ pub fn emit_obj_target_abi(triple: str) -> Option<ObjTargetAbi> {
         return .Some(emit_obj_target_abi_of(spec.profile(), spec.env()))
     }
     .None
+}
+
+/// Pack the canonical resolved target ABI for `triple` (or `None` when unrecognized) into `out`.
+pub fn emit_pack_obj_target_abi(triple: str, mut out: Vec<u8>) {
+    bind.Pack.pack(emit_obj_target_abi(triple), mut out.items)
 }
 
 priv fn emit_obj_env_var_digest(name: str) -> Option<blood.Hash> needs { std.os.Libc } {

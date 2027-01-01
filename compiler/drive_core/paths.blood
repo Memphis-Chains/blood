@@ -378,7 +378,7 @@ pub fn resolve_cache_dir_readonly(subdirs: [str]) -> Option<str> needs { std.os.
             .Ok(candidate) => .Some(candidate)
             .Err(_) => .None
         }
-        .Invalid { .. } | .Absent => .None
+        .Invalid | .Absent => .None
     }
 }
 

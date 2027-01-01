@@ -617,7 +617,6 @@ fn k2_pack_test_cases(cases: TestCases, mut out: Vec<u8>) {
 /// remembering verification, no cache bypass, and no `BLOOD_BUDGET_AUDIT` or
 /// `BLOOD_VERIFY_INCREMENTAL=1` emit-time pass. `--frozen` reads without writing.
 fn k2_run_request(inv: CliInvocation, req: TestRequest) -> bool needs { std.os.Libc } {
-    if verdict_io_active(req.verdict_io) { return false }
     inv.db != "" && req.exact_targets.len() == 0u64 && k2_verdict_request(req) &&
         k2_cache_env_ok() && !budget_audit_active() && !blood.emit.emit_receipt_verify_enabled()
 }

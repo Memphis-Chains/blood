@@ -386,10 +386,12 @@ fn k2_verdicts_fingerprint_native(mut verdicts: K2Verdicts, disk_system: bool, m
 }
 
 /// A request whose answer is a plain default verdict: Auto engine, default case span, no
-/// listing, trace, captured output, --trials or --shrink-probes.
+/// listing, trace, captured output, --trials, --shrink-probes, or portable verdict file I/O
+/// (whose `portable_stamp` changes cone digests, so writable runs use `RevokeOnly` instead).
 fn k2_verdict_request(req: TestRequest) -> bool {
     req.cases is .Default && req.engine is .Auto && !req.release && !req.guard.enabled() && !req.sanitizer.is_enabled() && !req.list && !req.failed &&
-        req.exact_targets.len() == 0u64 && !req.trace && !req.show_output && !req.update && req.trials is .None && req.shrink_probes is .None
+        req.exact_targets.len() == 0u64 && !req.trace && !req.show_output && !req.update && req.trials is .None && req.shrink_probes is .None &&
+        !verdict_io_active(req.verdict_io)
 }
 
 /// A non-listing request sharing the default build mode (no release, page-guard, or sanitizer)
@@ -982,7 +984,8 @@ priv fn verdict_context_in(
 /// [[k2_verdict_pure_context]] while native, non-pure, and cutover verdicts fail closed. Non-frozen
 /// default-build-mode non-default requests
 /// (`--fuzz`, `--seed`, `--seeds`, `--replay`, `--trials`, `--shrink-probes`, `--failed`,
-/// `--engine vm|native`, `--trace`, `--show-output`, `--update`) get `RevokeOnly` without hashing
+/// `--engine vm|native`, `--trace`, `--show-output`, `--update`, `--verdicts-in`,
+/// `--verdicts-out`) get `RevokeOnly` without hashing
 /// compiler/native contexts so passing runs do zero cache I/O and failures still evict cached
 /// verdicts across `dev_image`/`engine`/span shifts (and `--timeout` when combined with them).
 fn k2_verdicts_for(inv: CliInvocation, req: TestRequest, identity: blood.emit.BinaryIdentity, library: blood.Hash, target: str, p: blood.runner.TestPolicy, direct: bool) -> K2Verdicts needs { std.os.Libc } {
@@ -1828,16 +1831,30 @@ struct K2VerdictProbe {
     priv settle_mode: VerdictSettleMode = .Immediate
 }
 
-fn k2_verdict_apply_row(mut probe: K2VerdictProbe, key: blood.Hash, t: blood.runner.SelectedTest, row: K2VerdictRow, allow_cutover: bool) -> bool {
-    if row.key != key || row.name != t.name { return false }
-    if (!allow_cutover || t.abi.engine_bound) && row.cutover is .Some(_) { return false }
-    if row.ran != t.span.count { return false }
-    let .Some(engine) = k2_engine_of(row.engine) else { return false }
+/// Shared key, name, span, cutover, and engine-routing check for local and portable verdict rows.
+priv fn verdict_row_observation(
+    key: blood.Hash,
+    t: blood.runner.SelectedTest,
+    row_key: blood.Hash,
+    row_name: str,
+    row_ran: u64,
+    engine: blood.runner.TestEngine,
+    cutover: Option<str>,
+    allow_cutover: bool,
+) -> Option<blood.runner.TestObservation> {
+    if row_key != key || row_name != t.name || row_ran != t.span.count { return .None }
+    if (!allow_cutover || t.abi.engine_bound) && cutover is .Some(_) { return .None }
     // Only the planned engine, or Auto's one narrow VM-to-native cutover, may answer.
-    let routed = if row.cutover is .None { engine == t.engine } else { t.engine is .Vm && engine is .Native }
-    if !routed { return false }
-    if row.cutover is .Some(why) { probe.cut = .Some(why.clone()) }
-    probe.hit = .Some(blood.runner.TestObservation { engine, stop: .Complete, ran: row.ran, cutover: row.cutover.clone() })
+    let routed = if cutover is .None { engine == t.engine } else { t.engine is .Vm && engine is .Native }
+    if !routed { return .None }
+    .Some(blood.runner.TestObservation { engine, stop: .Complete, ran: row_ran, cutover: cutover.clone() })
+}
+
+fn k2_verdict_apply_row(mut probe: K2VerdictProbe, key: blood.Hash, t: blood.runner.SelectedTest, row: K2VerdictRow, allow_cutover: bool) -> bool {
+    let .Some(engine) = k2_engine_of(row.engine) else { return false }
+    let .Some(obs) = verdict_row_observation(key, t, row.key, row.name, row.ran, engine, row.cutover, allow_cutover) else { return false }
+    if obs.cutover is .Some(why) { probe.cut = .Some(why.clone()) }
+    probe.hit = .Some(move obs)
     true
 }
 
@@ -2837,7 +2854,8 @@ priv fn portable_elf_needs_clang_rt(
     blood.drive_core.link_needs_clang_rt(.Executable, purpose, cc_knobs) || sanitizer.requires_clang_link()
 }
 
-/// Cross-machine portable verdict-key contexts computed for `--portable-keys` and `--verdicts-in`/`--verdicts-out`.
+/// Cross-machine portable verdict-key contexts for `--portable-keys`, `--verdicts-in`, and
+/// `--verdicts-out`.
 priv struct PortableKeyContext {
     priv portable_pure_ctx: blood.Hash
     priv portable_native_ctx: Option<blood.Hash>
@@ -2883,7 +2901,6 @@ priv fn portable_key_encode(
     salt: str,
     def_name: blood_core.DefName,
     t: blood.runner.SelectedTest,
-    target_abi: Option<blood.emit.ObjTargetAbi>,
     engine: blood.runner.TestEngine,
     lane: PortableKeyLane,
 ) -> blood.Hash {
@@ -2900,7 +2917,7 @@ priv fn portable_key_encode(
     bind.Pack.pack(t.name, mut out.items)
     // Always include target and resolved ABI/endianness/format/env, even for Pure VM tests.
     bind.Pack.pack(t.target, mut out.items)
-    bind.Pack.pack(target_abi, mut out.items)
+    blood.emit.emit_pack_obj_target_abi(t.target, mut out)
     // Every field of `TestConeSpec` except `test_def: Lineage`.
     let blood.query.TestConeSpec { test_def: _, purity, cone_obj_digest, tier, target: cone_target, native } = t.cone
     bind.Pack.pack(purity, mut out.items)
@@ -2948,7 +2965,6 @@ priv fn portable_assign_engine_keys(
         portable_clear_keys(mut c, "engine")
         return
     }
-    let target_abi = blood.emit.emit_obj_target_abi(t.target)
     // `Auto`-routed pure VM tests that may cut over to native bind `portable_native_ctx` so the
     // key stays sound whether the run finishes on the VM or cuts over to native.
     let is_pure_vm = !t.effective_release() && !blood.runner.may_cutover_native(t, policy) && verdict_is_pure_with(t, engine, true)
@@ -2961,7 +2977,7 @@ priv fn portable_assign_engine_keys(
         }
         (pnc, .Native)
     }
-    let key = portable_key_encode(key_ctx, ctx.formats, ctx.salt, dn, t, target_abi, engine, lane)
+    let key = portable_key_encode(key_ctx, ctx.formats, ctx.salt, dn, t, engine, lane)
     c.eligible = true
     c.key_reason = "ok"
     c.portable_hash = .Some(key)

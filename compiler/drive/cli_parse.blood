@@ -1528,7 +1528,7 @@ priv fn verb_help_notes(word: str) -> Vec<str> {
         "test" => [
             "Fuzz (--fuzz) uses candidates (50) or seconds (30s) per target. --dev is the default; --release (-O3) combines freely with --guard[=underflow] or one of --asan/--tsan/--ubsan (not both).",
             "--portable-keys requires --list and JSON output (--json or --format=json); it reports store-independent verdict keys per test and allows --dev, --release, --engine, --guard, and sanitizer flags with --list (--guard and sanitizer flags report eligible: false with no key).",
-            "--verdicts-in/--verdicts-out perform strictly offline portable verdict file I/O (integrity-checked, not signed; works with --read-only-store); --verdicts-out must lie outside the store directory and writes only freshly executed passing eligible tests, never restored entries. --verdict-shadow re-runs every --verdicts-in hit, and --verdict-spot-check PCT (0..100, optional --verdict-spot-seed TEXT) re-runs a deterministic subset; any mismatch prints CONTRADICTION and exits 2. --verdict-salt TEXT mixes a caller namespace into portable verdict keys (requires --verdicts-in, --verdicts-out, or --portable-keys).",
+            "--verdicts-in/--verdicts-out perform strictly offline portable verdict file I/O (works with --read-only-store). Matching --verdicts-in entries skip execution, and the envelope only detects corruption (not signed), so pass only trusted or separately verified files; --verdicts-in cannot combine with --failed. --verdicts-out must lie outside the store directory, must differ from --verdicts-in, and writes only freshly executed passing eligible tests, never restored entries. --verdict-shadow re-runs every --verdicts-in hit, and --verdict-spot-check PCT (0-100, optional --verdict-spot-seed TEXT) re-runs a deterministic subset; any mismatch prints CONTRADICTION and exits 2. --verdict-salt TEXT mixes a caller namespace into portable verdict keys (requires --verdicts-in, --verdicts-out, or --portable-keys).",
             "--trace is a switch (not --trace=VAL) that traces one test, one seed or one replay on the VM; it requires one positional TEST, bt1_ TOKEN, or --replay TOKEN (e.g. --trace TEST, --trace --seed S TEST, or --trace --replay TOKEN).",
             {
                 let env = "env: BLOOD_TEST_TIMEOUT_MS=MS (default timeout), "
@@ -1537,8 +1537,7 @@ priv fn verb_help_notes(word: str) -> Vec<str> {
                 env.push("BLOOD_TEST_COHORT=0|1 (disable/force cohorting), ")
                 env.push("BLOOD_TEST_ALL_REACHING=1 (same as --all-reaching), ")
                 env.push("BLOOD_TEST_PROFILE=1 (phase timings), ")
-                env.push("BLOOD_NO_VERDICT_CACHE=1 (bypass cached verdicts), ")
-                env.push("BLOOD_REMOTE_CACHE=off (or 0/none; ignores --verdicts-in only, leaves --verdicts-out active), ")
+                env.push("BLOOD_NO_VERDICT_CACHE=1 (bypass cached verdicts, including --verdicts-in; leaves --verdicts-out active), ")
                 env.push("BLOOD_JOBS=N (parallel workers; default uses RAM/cgroup memory limit)")
                 env
             },
@@ -2669,8 +2668,8 @@ priv fn test_has_verdict_flag(split: SplitFlags) -> bool {
 }
 
 priv fn parse_verdict_io(verb: str, split: SplitFlags) -> VerdictIo fails { CliError } {
-    let input = test_nonempty_value(verb, split, "--verdicts-in")?
-    let output = test_nonempty_value(verb, split, "--verdicts-out")?
+    let input = split.values.lookup("--verdicts-in")
+    let output = split.values.lookup("--verdicts-out")
     let salt = test_nonempty_value(verb, split, "--verdict-salt")? ?? ""
     let spot_seed = test_nonempty_value(verb, split, "--verdict-spot-seed")?
     let shadow = split.switches.contains("--verdict-shadow")
@@ -2718,6 +2717,12 @@ priv fn validate_test_verdict_io(req: TestRequest) -> Option<(str, str)> {
     if v.output is .Some(p) && p == "" {
         return .Some(("--verdicts-out", "--verdicts-out requires a non-empty value"))
     }
+    if v.input is .Some(ip) && v.output is .Some(op) && ip == op {
+        return .Some(("--verdicts-out", "--verdicts-in and --verdicts-out must not refer to the same file"))
+    }
+    if v.input is .Some && (req.failed || !req.exact_targets.is_empty()) {
+        return .Some(("--verdicts-in", "--verdicts-in cannot combine with --failed or exact-target reruns"))
+    }
     if req.last && verdict_io_has_any(v) {
         return .Some(("--last", "--last takes no other options (only global flags such as --db or --json)"))
     }
@@ -2756,9 +2761,9 @@ priv fn validate_test_verdict_io(req: TestRequest) -> Option<(str, str)> {
     } else if !(req.cases is .Default) {
         match req.cases {
             .Default => .None
-            .Seeds { .. } => .Some("--seed/--seeds")
-            .Search { .. } => .Some("--fuzz")
-            .Replay { .. } => .Some("--replay")
+            .Seeds => .Some("--seed/--seeds")
+            .Search => .Some("--fuzz")
+            .Replay => .Some("--replay")
         }
     } else if req.trials is .Some {
         .Some("--trials")

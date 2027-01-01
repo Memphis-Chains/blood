@@ -445,7 +445,9 @@ priv fn cc_pgo_snapshot_path(store_dir: str, content: blood.Hash) -> str {
 /// rejections (`EACCES`, `EPERM`, `ELOOP`, `ENOTDIR`) fail closed with `EmitFault.BodyGap`
 /// carrying the cache-directory rejection reason when revalidation reports one, and other
 /// directory I/O failures (or a race where revalidation finds none) fail with
-/// `EmitFault.StoreIo`. Every other mode is returned as it is.
+/// `EmitFault.StoreIo`. Under `HostCacheAccess.ReadOnly`, returns an already-cached matching
+/// snapshot without creating directories or writing memos, and fails with `EmitFault.BodyGap` on a
+/// miss. Every other mode is returned as it is.
 pub fn cc_pgo_snapshot(store_dir: str, mode: blood.drive_core.PgoMode, cache_access: HostCacheAccess = .ReadWrite) -> blood.drive_core.PgoMode needs { std.os.Libc } fails { EmitFault } {
     let blood.drive_core.PgoMode.Use { profdata } = mode else { return mode.clone() }
     let fd: std.os.Fd = try { std.os.open(profdata, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)? } catch {

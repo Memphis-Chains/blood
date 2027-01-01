@@ -215,7 +215,8 @@ struct K2ObservationRow {
     cutover: str = ""
 }
 
-/// Under plain `--list`, `cone` through `fibers` stay at their defaults; `--list --portable-keys` populates them without executing.
+/// Under plain `--list`, `cone` through `fibers` stay at their defaults;
+/// `--list --portable-keys` populates them without executing.
 @derive(std.Json)
 struct K2ChoiceRow {
     name: str

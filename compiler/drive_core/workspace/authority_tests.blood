@@ -293,7 +293,6 @@ test "pkg_allow_ffi_test_deps records local test_deps allow_ffi without widening
 }
 
 test "pkg_allow_ffi_test_deps walks transitive allow_ffi deps of test_deps-only wrappers" {
-    assert PROBE_VERSION >= 36u8
     let app_m = pkg_decode("Package { name: \"app\", entry: \"app.main\", test_deps: [Dep { name: \"wrap1\", allow_ffi: true }, Dep { name: \"blocked\", allow_ffi: true }, Dep { name: \"purewrap\", allow_ffi: true }] }\n")?
     let found: Vec<PkgFound> = [
         PkgFound { dir: ".", manifest: app_m.clone() },
@@ -309,4 +308,16 @@ test "pkg_allow_ffi_test_deps walks transitive allow_ffi deps of test_deps-only 
     assert tbl[1].allow_ffi_deps.is_empty()
     let edges = pkg_allow_ffi_test_deps(found, tbl)
     assert edges == [(tbl[0].id, tbl[1].id)]
+
+    // A test_deps wrapper pointing back solely to the owner's own FFI does not emit a self-only
+    // edge, while one also reaching a second FFI package still does.
+    let self_m = pkg_decode("Package { name: \"self_ffi\", entry: \"self_ffi.main\", ffi: Ffi { symbols: [\"s_*\"] }, test_deps: [Dep { name: \"back\", allow_ffi: true }, Dep { name: \"both\", allow_ffi: true }] }\n")?
+    let cyc_found: Vec<PkgFound> = [
+        PkgFound { dir: ".", manifest: self_m.clone() },
+        PkgFound { dir: "pkg/back", manifest: pkg_decode("Package { name: \"back\", deps: [Dep { name: \"self_ffi\", allow_ffi: true }] }\n")? },
+        PkgFound { dir: "pkg/both", manifest: pkg_decode("Package { name: \"both\", deps: [Dep { name: \"self_ffi\", allow_ffi: true }, Dep { name: \"other\", allow_ffi: true }] }\n")? },
+        PkgFound { dir: "pkg/other", manifest: pkg_decode("Package { name: \"other\", ffi: Ffi { symbols: [\"o_*\"] } }\n")? },
+    ]
+    let cyc_tbl = pkg_table(cyc_found, true, .Some(self_m), [], .Exact(.Test), PackageLock {})?
+    assert pkg_allow_ffi_test_deps(cyc_found, cyc_tbl) == [(cyc_tbl[0].id, cyc_tbl[2].id)]
 }

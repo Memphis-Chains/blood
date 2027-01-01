@@ -331,7 +331,8 @@ struct K2TestHost {
     verdicts: K2Verdicts = .Off
     priv portable_keys: Option<PortableKeyContext> = .None
     priv portable_verdicts: PortableVerdictStore = PortableVerdictStore {}
-    /// Snapshotted `DefName` bindings for the last cohort group before `ReleaseBeforeEmit` drops `cs`.
+    /// Snapshotted `DefName` bindings for the last cohort group before `ReleaseBeforeEmit`
+    /// drops `cs`.
     priv portable_def_names: Map<blood_core.DefId, blood_core.DefName> = Map.new()
     /// `(id, name)` pairs of cacheable tests whose batched failures plus `SkipAll`
     /// non-passing outcomes (any `!k2_default_pass` without a `replay_key` on `ReadWrite`/`WriteOnly`,
