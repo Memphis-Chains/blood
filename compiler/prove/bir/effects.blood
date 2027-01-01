@@ -998,27 +998,76 @@ priv fn vb_cap_map_with_defs(
     VbCapMap { all, has_mut, regs: move solved.regs, slots: move solved.slots }
 }
 
-priv fn vb_ty_no_inline_borrow(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, depth: u32) -> bool {
-    if depth > 16u32 || ty.to_u64() >= m.types.len() { return false }
-    match m.types[ty.to_u64()] {
-        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. }
-        | compiler.BirTypeNode.Simd { .. } | compiler.BirTypeNode.Str | compiler.BirTypeNode.Slice { .. }
-        | compiler.BirTypeNode.Buf { .. } => true
-        compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } | compiler.BirTypeNode.RuntimeCell { .. }
-        | compiler.BirTypeNode.Fn { .. } | compiler.BirTypeNode.Closure { .. } => false
-        compiler.BirTypeNode.Array { elem, .. } => vb_ty_no_inline_borrow(m, abi, elem, depth + 1u32)
-        compiler.BirTypeNode.Tuple { items } => for it in items { if !vb_ty_no_inline_borrow(m, abi, it, depth + 1u32) { break false } } else { true }
-        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(abi, def) {
-            Option.Some { value: si } => !(m.structs[si.to_u64()].repr is compiler.BirRepr.Union) && (for fd in m.structs[si.to_u64()].fields { if !vb_ty_no_inline_borrow(m, abi, fd.ty, depth + 1u32) { break false } } else { true })
-            Option.None => false
+/// Memoized check that `ty` carries no inline borrow (`View`/`Mut`/`RuntimeCell`/`Fn`/`Closure`),
+/// union, unresolved nominal, or cycle. Uses the same `memo` encoding as [[vb_ty_read_clean_in]]:
+/// `1u8` = clean, `2u8` = dirty/cyclic/active, `d >= 3u8` = depth-truncated at `depth >= d - 3`,
+/// so shared acyclic DAG types are visited in linear time instead of exponentially.
+priv fn vb_ty_no_inline_borrow_in(
+    m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, depth: u32, mut memo: Map<u32, u8>,
+) -> u8 {
+    if depth > 16u32 { return 3u8 }
+    if ty.to_u64() >= m.types.len() { return 2u8 }
+    if memo.get_cloned(ty) is .Some(st) {
+        if st <= 2u8 { return st }
+        if depth >= (st - 3u8).to_u32() { return 3u8 }
+    }
+    memo.insert(ty, 2u8)
+    let res: u8 = match m.types[ty.to_u64()] {
+        .Unit | .Bool | .Scalar { .. } | .Simd { .. } | .Str | .Slice { .. } | .Buf { .. } => 1u8
+        .View { .. } | .Mut { .. } | .RuntimeCell { .. } | .Fn { .. } | .Closure { .. } => 2u8
+        .Array { elem, .. } => vb_ty_no_inline_borrow_in(m, abi, elem, depth + 1u32, mut memo)
+        .Tuple { items } => {
+            let acc = 1u8
+            for it in items {
+                let r = vb_ty_no_inline_borrow_in(m, abi, it, depth + 1u32, mut memo)
+                if r == 2u8 {
+                    acc = 2u8
+                    break
+                }
+                if r == 3u8 { acc = 3u8 }
+            }
+            acc
         }
-        compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(abi, def) {
-            Option.Some { value: ei } => for v in m.enums[ei.to_u64()].variants {
-                if !(for fd in v.fields { if !vb_ty_no_inline_borrow(m, abi, fd.ty, depth + 1u32) { break false } } else { true }) { break false }
-            } else { true }
-            Option.None => false
+        .Struct { def } => match compiler.memo_struct_row(abi, def) {
+            .Some(si) => {
+                let sd = m.structs[si.to_u64()]
+                if sd.repr is .Union { 2u8 } else {
+                    let acc = 1u8
+                    for fd in sd.fields {
+                        let r = vb_ty_no_inline_borrow_in(m, abi, fd.ty, depth + 1u32, mut memo)
+                        if r == 2u8 {
+                            acc = 2u8
+                            break
+                        }
+                        if r == 3u8 { acc = 3u8 }
+                    }
+                    acc
+                }
+            }
+            .None => 2u8
+        }
+        .Enum { def } => match compiler.memo_enum_row(abi, def) {
+            .Some(ei) => {
+                let acc = 1u8
+                for v in m.enums[ei.to_u64()].variants {
+                    for fd in v.fields {
+                        let r = vb_ty_no_inline_borrow_in(m, abi, fd.ty, depth + 1u32, mut memo)
+                        if r == 2u8 {
+                            acc = 2u8
+                            break
+                        }
+                        if r == 3u8 { acc = 3u8 }
+                    }
+                    if acc == 2u8 { break }
+                }
+                acc
+            }
+            .None => 2u8
         }
     }
+    if res == 1u8 { memo.insert(ty, 1u8) }
+    else if res == 3u8 { memo.insert(ty, (depth + 3u32).to_u8()) }
+    res
 }
 
 /// Whether a read-only argument of type `ty` (passed `ByValue` or `ByPlace(Read)`) cannot reach any
@@ -1278,13 +1327,13 @@ priv fn vb_note_slot_isolation_bad(
 /// function free of [[vb_op_bails_slot_isolation]] and projected `AtomicAddr`.
 priv fn vb_slot_is_isolated(
     m: compiler.BirModule, f: compiler.BirFunction, mut abi: compiler.AbiMemo,
-    bad: Vec<bool>, si: u64,
+    mut no_ib_memo: Map<u32, u8>, bad: Vec<bool>, si: u64,
 ) -> bool {
     if si >= f.slots.len() || (si < bad.len() && bad[si]) { return false }
     let sl = f.slots[si]
     vb_slot_isolation_cand(m.types, f, sl)
         && !compiler.interior_mut(m, mut abi, sl.ty)
-        && vb_ty_no_inline_borrow(m, abi, sl.ty, 0u32)
+        && vb_ty_no_inline_borrow_in(m, abi, sl.ty, 0u32, mut no_ib_memo) == 1u8
 }
 
 /// Frame-owned aggregate slots whose inline fields cannot be mutated by unrelated calls or
@@ -1343,9 +1392,10 @@ priv fn vb_compute_slot_field_local_with(m: compiler.BirModule, f: compiler.BirF
     }
     if !has_field || !has_haz { return [] }
     let out = Vec.filled(ns, false)
+    let no_ib_memo = Map.new<u32, u8>()
     let any = false
     for si: u64 in 0..ns {
-        if vb_slot_is_isolated(m, f, mut om.abi, bad, si) {
+        if vb_slot_is_isolated(m, f, mut om.abi, mut no_ib_memo, bad, si) {
             out[si] = true
             any = true
         }

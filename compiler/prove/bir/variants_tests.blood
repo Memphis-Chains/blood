@@ -947,6 +947,7 @@ test "active-variant check scales linearly on repeated loads, wide switches, dro
     let st_wide = variant_test_stats(m_wide, f_wide)?
     assert st_wide.switch_case_steps == n_arms
     assert st_wide.inst_steps <= n_arms + 16
+    assert st_wide.enum_class_steps <= n_arms
 
     // 400 sibling DropSlot+Drop instructions in one arm.
     let n_drops = 400u64
@@ -1013,6 +1014,145 @@ test "active-variant check scales linearly on repeated loads, wide switches, dro
     assert st_stores.param_scans == 1
     assert st_stores.inst_steps <= n_stores + 16
     assert st_stores.place_scan_steps <= n_stores + 16
+
+    // 300 chained switches lending the same borrowed Option to fresh SSA registers (both
+    // tag-only inline lends and 1-hop-live indirect lends through a view slot).
+    let n_chain = 300u64
+    let exit_bb = (n_chain + 1).to_u32()
+    for indirect_use in [false, true] {
+        let cregs: Vec<u32> = []
+        let cblks: Vec<compiler.BirBlock> = Vec.with_capacity(n_chain + 2)
+        let lend_place = if indirect_use {
+            compiler.BirPlace {
+                root: 0, projections: [.Deref { elem_ty: TEST_TY_OPT, mutable: false }],
+            }
+        } else { vt_place_of(0) }
+        let prev_lend = 0u32
+        for i in 0..n_chain {
+            let insts: Vec<compiler.BirInst> = []
+            if indirect_use && i > 0 {
+                let er = cregs.len().to_u32()
+                cregs.push(TEST_TY_NEV)
+                insts.push(vt_inst(.ExtractEnumField {
+                    dst: er, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0, src: prev_lend,
+                }))
+            }
+            let lr = cregs.len().to_u32()
+            cregs.push(TEST_TY_VIEW_OPT)
+            let tr = cregs.len().to_u32()
+            cregs.push(TEST_TY_U8)
+            insts.push(vt_inst(.LendPlace { dst: lr, place: lend_place.clone() }))
+            insts.push(vt_inst(.ExtractEnumTag { dst: tr, enum_hash: TEST_DEF_OPT, src: lr }))
+            cblks.push(vt_blk(
+                i.to_u32(), insts, variant_test_switch_one(tr, 1, (i + 1).to_u32(), exit_bb),
+            ))
+            prev_lend = lr
+        }
+        let tail_r = cregs.len().to_u32()
+        cregs.push(TEST_TY_NEV)
+        let tail_inst = if indirect_use {
+            vt_inst(.ExtractEnumField {
+                dst: tail_r, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0, src: prev_lend,
+            })
+        } else {
+            vt_inst(.LoadPlace {
+                dst: tail_r, place: variant_test_place(0, 1, 0, TEST_TY_NEV),
+            })
+        }
+        cblks.push(vt_blk(n_chain.to_u32(), [tail_inst], variant_test_trap()))
+        cblks.push(vt_blk(exit_bb, [], variant_test_trap()))
+        let pty = if indirect_use { TEST_TY_VIEW_OPT } else { TEST_TY_OPT }
+        let (pc, sc) = nev_param(0, pty, .Read)
+        let f_chain = vt_fn([sc], cregs, cblks)
+        f_chain.params = [pc]
+        let st_chain = variant_test_stats(m, f_chain)?
+        let cap = if indirect_use { n_chain * 16 + 32 } else { n_chain * 8 + 32 }
+        assert st_chain.snap_entries <= cap
+    }
+
+    // 12-level, 8-variant acyclic DAG enum (8^12 unmemoized paths): both as an unrelated
+    // non-exported ParamSink and as a sibling field of a tracked NonEmptyVec enum, plus
+    // vb_compute_slot_field_local coverage for non-exported vs exported ParamSink.
+    let m_dag = variant_test_mod(false)
+    let cur_ty = TEST_TY_U64
+    for lvl in 1u64..=12u64 {
+        let def = m_dag.refs.len().to_u32()
+        m_dag.refs.push(.Layout { id: compiler.layout_hash_str("vt.Dag$lvl") })
+        let dvars: Vec<compiler.BirVariantDef> = Vec.with_capacity(8)
+        for vi in 0u64..8u64 {
+            dvars.push(compiler.BirVariantDef {
+                name: "V$vi", fields: [variant_test_field("x", cur_ty)], field_ranges: [.None],
+            })
+        }
+        m_dag.enums.push(compiler.BirEnumDef { def, variants: dvars, group: [] })
+        cur_ty = m_dag.types.len().to_u32()
+        m_dag.types.push(.Enum { def })
+    }
+    let noop_def = m_dag.refs.len().to_u32()
+    m_dag.refs.push(.Callee { sym: nev_sym("vt.noop") })
+    m_dag.functions.push(variant_test_stub(noop_def, TEST_TY_UNIT, []))
+    let (po_dag, so_dag) = nev_param(0, TEST_TY_OPT, .Move)
+    let (pd_dag, sd_dag) = nev_param(1, cur_ty, .Move)
+    let f_dag_unrel = vt_fn(
+        [so_dag.clone(), sd_dag.clone()],
+        [TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_UNIT, TEST_TY_NEV],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_OPT, 1, 2),
+            vt_blk(1, [
+                vt_inst(.Call { dst: 2, callee: noop_def, args: [] }),
+                vt_inst(.LoadPlace { dst: 3, place: variant_test_place(0, 1, 0, TEST_TY_NEV) }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_dag_unrel.params = [po_dag.clone(), pd_dag.clone()]
+    assert variant_test_rule(m_dag, f_dag_unrel) is .None
+
+    // Embed E12 directly inside the tracked Msg enum so vb_ty_no_inline_borrow_in must walk it.
+    m_dag.enums[1].variants[1].fields[1] = variant_test_field("dag", cur_ty)
+    let (pm_dag, sm_dag) = nev_param(0, TEST_TY_MSG, .Move)
+    assert sm_dag.kind is .ParamSink && sd_dag.kind is .ParamSink
+    let (pv_dag, sv_dag) = nev_param(1, TEST_TY_BUF, .Inout)
+    let f_dag_msg = vt_fn(
+        [sm_dag.clone(), sv_dag.clone()],
+        [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_UNIT, TEST_TY_U64],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+            vt_blk(1, [
+                vt_inst(.Call {
+                    dst: 2, callee: TEST_DEF_APPEND,
+                    args: [
+                        .ByPlace { place: vt_place_of(1), convention: .Inout },
+                        .ByPlace {
+                            place: variant_test_place(0, 1, 2, TEST_TY_VEC), convention: .Read,
+                        },
+                    ],
+                }),
+                vt_inst(.BufLen {
+                    dst: 3,
+                    source: .Place {
+                        place: compiler.BirPlace {
+                            root: 0,
+                            projections: [
+                                .Variant { variant_idx: 1, field_idx: 0, field_ty: TEST_TY_NEV },
+                                .Field { field_idx: 0, field_ty: TEST_TY_BUF },
+                            ],
+                        },
+                    },
+                }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_dag_msg.params = [pm_dag.clone(), pv_dag.clone()]
+    assert variant_test_rule(m_dag, f_dag_msg) is .None
+    let om_dag = own_memo(m_dag)
+    let sfl_ok = vb_compute_slot_field_local(m_dag, f_dag_msg, mut om_dag)
+    assert sfl_ok.len() == 2 && sfl_ok[0] && !sfl_ok[1]
+    let f_dag_exp = f_dag_msg.clone()
+    f_dag_exp.export_name = .Some("c_dag")
+    let sfl_exp = vb_compute_slot_field_local(m_dag, f_dag_exp, mut om_dag)
+    assert sfl_exp.len() == 0
 }
 
 test "active-variant check preserves recursive enum regs across non-dropping local fills" {
@@ -1275,6 +1415,41 @@ pub struct Cell<T> { priv value: T }
 pub fn Cell.new<T>(move value: T) -> Cell<T> { Cell<T> { value } }
 pub fn Cell.get(c: Cell<u64>) -> u64 { c.value }
 """
+    let ext_src = """
+namespace std.ext;
+shareable extern service C {
+    fn ping(n: u64) -> u64 = "vt_ext_ping";
+}
+priv fn is_even(n: u64) -> bool { n % 2 == 0 }
+priv fn ccall_view(o: view std.Option<std.NonEmptyVec<u64>>, n: u64) -> u64 needs { C } {
+    let p = if n == 999 { C.ping(n) } else { 0 }
+    match o { .Some(v) if is_even(n) => v.len() + p, _ => 0 }
+}
+priv fn ccall_borrow(o: std.Option<std.NonEmptyVec<u64>>, n: u64) -> u64 needs { C } {
+    let p = if n == 999 { C.ping(n) } else { 0 }
+    match o { .Some(v) if is_even(n) => v.len() + p, _ => 0 }
+}
+priv fn ccall_move(move o: std.Option<std.NonEmptyVec<u64>>, n: u64) -> u64 needs { C } {
+    let p = if n == 999 { C.ping(n) } else { 0 }
+    match o { .Some(v) if is_even(n) => v.len() + p, _ => 0 }
+}
+priv fn ccall_local_view(move o: std.Option<std.NonEmptyVec<u64>>, n: u64) -> u64 needs { C } {
+    let p = if n == 999 { C.ping(n) } else { 0 }
+    let vo: view std.Option<std.NonEmptyVec<u64>> = o
+    match vo { .Some(v) if is_even(n) => v.len() + p, _ => 0 }
+}
+pub fn run_ccall(
+    o: std.Option<std.NonEmptyVec<u64>>,
+    move o_move: std.Option<std.NonEmptyVec<u64>>,
+    move o_lv: std.Option<std.NonEmptyVec<u64>>,
+    n: u64,
+) -> u64 {
+    provide { C } {
+        ccall_view(o, n) + ccall_borrow(o, n)
+            + ccall_move(move o_move, n) + ccall_local_view(move o_lv, n)
+    }
+}
+"""
     let app_src = """
 namespace app;
 pub enum Rec { Node { at: std.NonEmptyVec<u64>, next: Rec }, Nil }
@@ -1353,17 +1528,31 @@ pub fn entry() -> u64 {
         + call_view_cell(o, g) + view_linear(o, tok) + nested_cell(no, g) + or_pat_cell(ro, g)
         + rec_view_cell(r, g) + rec_borrow_cell(r, g) + rec_move_cell(move r, g)
         + tree_view(tr) + msg_drop_guard(msg) + msg_consume(move msg)
-    s + spend_tok(move tok)
+    let o3: std.Option<std.NonEmptyVec<u64>> = .Some(std.NonEmptyVec.one<u64>(7))
+    let o4: std.Option<std.NonEmptyVec<u64>> = .Some(std.NonEmptyVec.one<u64>(7))
+    s + std.ext.run_ccall(o, move o3, move o4, 2) + spend_tok(move tok)
 }
 """
     let m = blood.check.check_k2_link(
-        [("std.blood", std_src), ("rt.blood", rt_src), ("cell.blood", cell_src)],
+        [
+            ("std.blood", std_src), ("rt.blood", rt_src),
+            ("cell.blood", cell_src), ("ext.blood", ext_src),
+        ],
         app_src, "app.entry",
     )?
-    // Confirm std.NonEmptyVec received its canonical marker so the variant pass actually ran.
+    // Confirm std.NonEmptyVec received its canonical marker and the CCall bodies were retained.
     let abi = compiler.abi_memo(m)
     assert compiler.memo_has_non_empty_vec(m, mut abi)
+    let ccall_fns = 0u64
+    for fe in m.functions {
+        let has_cc = for blk in fe.function.blocks {
+            if (for inst in blk.insts { if inst.op is .CCall { .. } { break true } } else { false })
+            { break true }
+        } else { false }
+        if has_cc { ccall_fns += 1 }
+    }
+    assert ccall_fns >= 4
     let heap = blood.eval.heap_new()
     let val = blood.eval.run(m, m.entry, [], mut heap, blood.eval.Budget { max_steps: 400000 })?
-    assert blood.eval.eval_bits(val)? == 16
+    assert blood.eval.eval_bits(val)? == 20
 }
