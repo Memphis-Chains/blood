@@ -3,9 +3,10 @@
 /// POSIX halves of `blood_restore_abnormal_exit{,_async}`.
 ///
 /// All functions reachable from `te_on_signal`, `te_on_sigcont`, and
-/// `te_restore_abnormal_exit_async` are `@overflow(wrap)` and strictly async-signal-safe (zero
-/// allocations, zero `provide`, zero mutex parks/wakes, zero TLS beyond `__errno_location` /
-/// `__error`, zero dynamic array indexing, zero implicit traps).
+/// `te_restore_abnormal_exit_async` are `@overflow(wrap)` (or arithmetic-free, like
+/// `te_restore_ex`) and strictly async-signal-safe (zero allocations, zero `provide`, zero mutex
+/// parks/wakes, zero TLS beyond `__errno_location` / `__error`, zero dynamic array indexing, zero
+/// implicit traps).
 namespace std.rt;
 
 @overflow(wrap)
@@ -237,8 +238,10 @@ priv fn te_suspend_self(st: u64, has_orig_in: bool, orig_lo_in: u64) needs { Ter
     let raw_cap_err: i32 = 0i32
     if s != 0u64 && !already_failed {
         let tty: i32 = te_get_fd(s, TE_CL_TTY_ENC)
-        if tty >= 0 && te_ld_u32(s, TE_CL_RAW_HOST, .Relaxed) != 0 {
-            // A peer may have stopped first, letting the shell restore cooked mode already.
+        if tty >= 0 && has_saved_raw(s) {
+            // Raw-host slots keep entry-time raw settings in case a peer stopped first and the
+            // shell restored cooked mode. Non-raw slots reuse a capture from an earlier incomplete
+            // `term_exit_suspend_for` (even if `COOKED_RESTORED == 0`).
             cur_raw = te_load_termios(s, TE_CL_RAW_ATTRS)
             had_raw = true
         } else if tty >= 0 {
@@ -422,7 +425,12 @@ priv fn te_suspend_self(st: u64, has_orig_in: bool, orig_lo_in: u64) needs { Ter
                             break ()
                         }
                     }
-                    if rc == 0i32 && tc_err == 0i32 { reentered = true }
+                    if rc == 0i32 && tc_err == 0i32 {
+                        // Clears only a non-raw slot's temporary capture flag; raw-host slots keep
+                        // `TE_CL_RAW_HOST != 0` and `TE_CL_RAW_ATTRS` intact for future stops.
+                        te_st_u32(s, TE_CL_HAS_RAW, 0, .Release)
+                        reentered = true
+                    }
                 }
             }
             let tty_needs_cooked: bool = reentered || (tty >= 0i32 && tc_err != 0i32)
@@ -448,7 +456,7 @@ priv fn te_suspend_self(st: u64, has_orig_in: bool, orig_lo_in: u64) needs { Ter
             } else {
                 te_set_vt_restored(st, 0u32)
                 te_st_u32(st, TE_OFF_FLAGS_RESTORED, 0u32, std.sync.Ordering.Release)
-                let (re, rw): (i32, bool) = te_replay_resume_bytes(st, s, TE_WRITE_RESUME)
+                let (re, rw, _) = replay_resume_with_budget(st, s, TE_WRITE_RESUME, .PerSegment)
                 replay_err = re
                 replay_wrote = rw
                 if replay_err != 0i32 && !replay_wrote { te_set_vt_restored(st, prev_vt_restored) }
@@ -516,7 +524,15 @@ priv fn te_suspend_self(st: u64, has_orig_in: bool, orig_lo_in: u64) needs { Ter
         te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
         return
     }
-    if !pipe_abort && replay_err == 0i32 && te_ld_i32(st, TE_OFF_RESUME_ERR, std.sync.Ordering.Acquire) == 0i32 {
+    let susp = te_ld_u32(st, TE_OFF_SUSPENDED, .Acquire)
+    if !pipe_abort
+        && replay_err == 0i32
+        && te_ld_i32(st, TE_OFF_RESUME_ERR, std.sync.Ordering.Acquire) == 0i32
+        && susp != SUSPEND_CLEAN
+    {
+        if susp == SUSPEND_PARTIAL && s != 0u64 {
+            te_st_u32(st, TE_OFF_SUSPENDED, 0, .Release)
+        }
         mark_resumed(st)
     }
     let (_, to_idle): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, TE_SUSPENDING, TE_IDLE)
@@ -623,8 +639,15 @@ priv fn te_on_sigcont(_signo: i32) {
 
 // ---- Transaction locking (`begin` / `end`) and `scope` / `unscope` (normal context) ----
 
+/// Whether `te_begin` waits for an in-flight `SIGTSTP` suspend or stop transition after acquiring
+/// `TE_OFF_LOCK`, or returns `false` immediately so explicit suspend and resume callers do not
+/// spin on a handler-initiated `TE_SUSPENDING` or `TE_STOPPED` phase. A deferred `SIGTSTP`
+/// running inside another thread's `te_end` still holds `TE_OFF_LOCK` until it finishes.
+@derive(Copy)
+priv enum BeginMode { WaitSuspend, FailOnSuspend }
+
 @overflow(wrap)
-priv fn te_begin(st: u64) -> bool needs { TermExitSigSys } {
+priv fn te_begin(st: u64, mode: BeginMode = .WaitSuspend) -> bool needs { TermExitSigSys } {
     if std.os.target() is .Windows | .Wasm { return false }
     te_lock(st)
     loop {
@@ -641,7 +664,10 @@ priv fn te_begin(st: u64) -> bool needs { TermExitSigSys } {
             }
             return true
         }
-        if prev == TE_TERMINATING || prev > 0i32 {
+        if prev == TE_TERMINATING
+            || prev > 0i32
+            || (mode is .FailOnSuspend && (prev == TE_SUSPENDING || prev == TE_STOPPED))
+        {
             te_unlock(st)
             return false
         }
