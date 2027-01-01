@@ -39,6 +39,8 @@ pub struct Ctx { priv ffi_ctx: u64 }
 @derive(Copy)
 @repr(transparent)
 pub struct CSize { priv bits: i64 }
+@derive(Copy)
+pub enum CStr { priv Raw { addr: u64 } }
 """
 
 priv const CFN_APP_SRC: str = """
@@ -125,6 +127,15 @@ priv fn CfnFixture.plan(
     let owned = blood.own.check_body_full(checked.cfg, env, callees, .None)?
     let planned = blood.link.plan_unit(owned, [], env)?
     (owned, planned)
+}
+
+priv fn CfnFixture.own_sig(
+    fx: CfnFixture, src: str, home: str,
+) -> blood.FactsSig fails { blood.Rejected, blood.Unsupported } {
+    let (checked, env) = fx.check_env(src, home)?
+    let callees = Vec.filled(env.sigs.len(), Option<blood.FactsSig>.None)
+    let owned = blood.own.check_body_full(checked.cfg, env, callees, .None)?
+    owned.facts.sig
 }
 
 priv fn CfnFixture.own_status(fx: CfnFixture, src: str, home: str) -> str {
@@ -533,4 +544,42 @@ test "CFn direct calls enforce std.Unsafe, trust, C ABI crossing, conventions, a
     fk1.push("{ scope { let t = fork { let _ = g(1); () }; t.join_ok() } }")
     let p1 = blood.own.compile_probe_closed(fk1, "app.f")?
     assert p1.verdict == "worker_violation"
+}
+
+test "CFn direct calls share sg_foreign_op CStr crossing and loan rules" {
+    let fx = CfnFixture.new()?
+    let c = "std.ffi.CStr"
+    let u = "needs { std.Unsafe }"
+
+    // CStr view, mut, move, and slice arguments cross without an ownership gap.
+    let view_src = "namespace app; fn f(g: std.ffi.CFn<fn($c) -> u64>, s: $c) -> u64 $u { g(s) }"
+    let view_sig = fx.own_sig(view_src, "app.f")?
+    assert !view_sig.deterministic
+    let mut_src = "namespace app; fn f(g: std.ffi.CFn<fn(mut $c) -> ()>, mut s: $c) $u { g(mut s) }"
+    let mut_sig = fx.own_sig(mut_src, "app.f")?
+    let mut_changed = mut_sig.changes.any({ p => p.len() == 1 && p[0].input == 1u32 })
+    assert mut_changed
+    let move_src = "namespace app; fn f(g: std.ffi.CFn<fn(move $c) -> ()>, move s: $c) "
+    move_src.push("$u { g(move s) }")
+    let move_sig = fx.own_sig(move_src, "app.f")?
+    assert move_sig.unshared_extern is .Some
+    let slice_src = "namespace app; fn f(g: std.ffi.CFn<fn([$c]) -> u64>, xs: [$c]) -> u64 "
+    slice_src.push("$u { g(xs) }")
+    let slice_sig = fx.own_sig(slice_src, "app.f")?
+    assert slice_sig.host_reach == blood.Cap.Unsafe.bit()
+
+    // A CStr result forwards loan origins from every CStr-bearing call input.
+    let ret_src = "namespace app; fn f(g: std.ffi.CFn<fn($c) -> $c>, s: $c) -> $c $u { g(s) }"
+    let ret_sig = fx.own_sig(ret_src, "app.f")?
+    assert ret_sig.result_origins.len() == 1
+    assert ret_sig.result_origins[0].len() == 1
+    assert ret_sig.result_origins[0][0].sources.any({ src => src.input() == .Some(1u32) })
+
+    // A mut CStr target records an escape loan from each other CStr-bearing call input.
+    let esc_src = "namespace app; fn f(g: std.ffi.CFn<fn(mut $c, $c) -> ()>, "
+    esc_src.push("mut out: $c, src: $c) $u { g(mut out, src) }")
+    let esc_sig = fx.own_sig(esc_src, "app.f")?
+    assert esc_sig.escapes.len() == 1
+    assert esc_sig.escapes[0].into_param == 1u32
+    assert esc_sig.escapes[0].sources.any({ src => src.input() == .Some(2u32) })
 }
