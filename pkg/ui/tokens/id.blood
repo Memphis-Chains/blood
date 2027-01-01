@@ -1,4 +1,4 @@
-/// Order-sensitive, type-tagged hierarchical node identity for `pkg/ui` and `pkg/tui`.
+/// Order-sensitive, type-tagged hierarchical node identity (currently used by `pkg/tui`).
 namespace ui.tokens
 
 priv const ROOT_RAW: u64 = 0x9e37_79b9_7f4a_7c15u64

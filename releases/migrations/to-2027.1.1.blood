@@ -38,8 +38,8 @@
 //   via `std.mem.type_id<K>()`, so raw hashes are per-process and not a wire
 //   format; suffix integer literals (such as `0u64`) when matching typed `u64`
 //   keys after `indexed`/`push_index`/`Id.index` renames. `tui.audit_focus` no
-//   longer emits `hover_none_id` because
-//   `Runtime.hover_chain` is `Vec<ui.tokens.Id>`.
+//   longer emits `hover_none_id` because `Runtime.hover_chain` is
+//   `Vec<ui.tokens.Id>`.
 
 Migration {
     schema_version: 1
@@ -82,7 +82,7 @@ Migration {
         .Note { symbol: "tui.View.is_focused", message: "id parameter is now ui.tokens.Id", origin: .Blood }
         .Note { symbol: "tui.View.is_hovered", message: "id parameter is now ui.tokens.Id", origin: .Blood }
         .Note { symbol: "tui.View.is_hovered_exact", message: "id parameter is now ui.tokens.Id", origin: .Blood }
-        .Note { symbol: "tui.View.keyed", message: "key is now generic K: std.Hash (replaces tui.View.indexed; existing str calls keep compiling; explicit type args or fn-value refs must include K)", origin: .Blood }
+        .Note { symbol: "tui.View.keyed", message: "key is now generic K: std.Hash (replaces tui.View.indexed; existing str calls keep compiling; explicit type args or fn-value refs must include K; suffix integer literals such as 0u64 when matching typed u64 keys)", origin: .Blood }
         .Note { symbol: "tui.View.last_id", message: "now returns Option<ui.tokens.Id> (.None when unkeyed or absent)", origin: .Blood }
         .Note { symbol: "tui.View.open_box_keyed", message: "key is now generic K: std.Hash (existing str calls keep compiling; explicit type args or fn-value refs must include K)", origin: .Blood }
         .Note { symbol: "tui.View.open_col_keyed", message: "key is now generic K: std.Hash (existing str calls keep compiling; explicit type args or fn-value refs must include K)", origin: .Blood }
@@ -91,7 +91,7 @@ Migration {
         .Note { symbol: "tui.View.open_scroll", message: "key is now generic K: std.Hash (existing str calls keep compiling; explicit type args or fn-value refs must include K)", origin: .Blood }
         .Note { symbol: "tui.View.overlay", message: "key is now generic K: std.Hash (existing str calls keep compiling; explicit type args or fn-value refs must include K)", origin: .Blood }
         .Rename { from: "tui.View.push_index", to: "tui.View.push_key", origin: .Blood }
-        .Note { symbol: "tui.View.push_key", message: "key is now generic K: std.Hash (replaces tui.View.push_index; existing str calls keep compiling; explicit type args or fn-value refs must include K)", origin: .Blood }
+        .Note { symbol: "tui.View.push_key", message: "key is now generic K: std.Hash (replaces tui.View.push_index; existing str calls keep compiling; explicit type args or fn-value refs must include K; suffix integer literals such as 0u64 when matching typed u64 keys)", origin: .Blood }
         .Note { symbol: "tui.View.reset", message: "focused and hovered parameters are now Option<ui.tokens.Id>", origin: .Blood }
         .Note { symbol: "tui.View.row_keyed", message: "key is now generic K: std.Hash (existing str calls keep compiling; explicit type args or fn-value refs must include K)", origin: .Blood }
         .Note { symbol: "tui.View.scope_id", message: "now returns ui.tokens.Id", origin: .Blood }

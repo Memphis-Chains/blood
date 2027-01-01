@@ -19,7 +19,7 @@
 
 ## Key invariants
 - `Group`, `RichGroup`, and `IdScope` are `linear` structs; tokens cannot be duplicated and scopes close in LIFO order.
-- Unkeyed `box`/`row`/`col` containers with `focusable: true` or a non-default `hover_background` receive a per-scope ordinal auto-`Id` (keyed by a private `AutoKey` struct, disjoint from user `K: std.Hash` key types via `ui.tokens.Id.child`) while staying transparent to descendant `ui.tokens.Id` scopes; plain unkeyed containers keep `.None` and stay out of `hover_chain`. Use `*_keyed` (or `v.keyed`) for conditional or dynamic interactive containers because earlier toggles in the same scope shift later ordinals.
+- Unkeyed `box`/`row`/`col` containers with `focusable: true` or a non-default `hover_background` receive a per-scope ordinal auto-`Id` (keyed by a private `AutoKey` struct, a distinct domain from user `K: std.Hash` key types via `ui.tokens.Id.child`; 64-bit hash, not collision-free) while staying transparent to descendant `ui.tokens.Id` scopes; plain unkeyed containers keep `.None` and stay out of `hover_chain`. Use `*_keyed` (or `v.keyed`) for conditional or dynamic interactive containers because earlier toggles in the same scope shift later ordinals.
 - Leaf builders return `()`; read emitted node identity from `v.last_id()` or `v.child_id(key)`.
 
 ## Module map (`namespace tui`)
