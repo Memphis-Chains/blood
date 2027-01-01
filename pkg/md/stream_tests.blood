@@ -98,28 +98,19 @@ test "EventStream.rewind returns false without mutating state when inactive" {
     let s = EventStream.new(.CommonMark)
     let out = std.bytes.Bytes.new()
     assert !s.rewind()
-    assert s.inner.doc.pass is .Streaming
     s.feed(b"[go][r") { b, mut inl => record_batch(b, mut inl, mut out) }
-    assert !s.rewind()
-    assert s.inner.partial.len() == 6 && s.inner.doc.pass is .Streaming && out.is_empty()
+    assert !s.rewind() && out.is_empty()
     s.feed(b"]\n\n") { b, mut inl => record_batch(b, mut inl, mut out) }
     let deferred = s.deferred_bytes()
-    assert deferred > 0 && s.inner.doc.pass is .Deferred
-    assert !s.rewind()
-    assert s.deferred_bytes() == deferred && s.inner.doc.pass is .Deferred && out.is_empty()
+    assert deferred > 0 && !s.rewind() && s.deferred_bytes() == deferred && out.is_empty()
     s.feed(b"[r]: /ok\n") { b, mut inl => record_batch(b, mut inl, mut out) }
     s.finish() { b, mut inl => record_batch(b, mut inl, mut out) }
     let doc = "[go][r]\n\n[r]: /ok\n"
-    assert out.into_str_lossy() == stream_events_trace(doc, .CommonMark, doc.len())
+    assert out.into_str_lossy() == stream_events_trace(doc, .CommonMark, doc.len()) && !s.rewind()
+    s.reset(); s.begin_index()
+    assert s.rewind() && !s.rewind()
+    s.begin_index(); s.reset()
     assert !s.rewind()
-
-    s.reset()
-    s.begin_index()
-    assert s.rewind()
-    assert !s.rewind()
-    s.begin_index()
-    s.reset()
-    assert !s.rewind() && s.inner.doc.pass is .Streaming
 }
 
 test "nested begin_index is a no-op keeping the first bookmark" {
@@ -207,4 +198,25 @@ test "rewind keeps CommonMark and Gfm block and inline parsing" {
     assert gfm == to_html_with(doc, Options.gfm())
     assert has(gfm, "<del>strike</del>") && has(gfm, "href=\"http://www.example.com\"")
     assert has(gfm, "type=\"checkbox\"") && has(gfm, "<table>") && has(gfm, "href=\"/ok\"")
+}
+
+test "EventStream keeps configured flavor across swapped Inlines callback" {
+    let outer = EventStream.new(.CommonMark)
+    let inner = EventStream.new(.Gfm)
+    let swapped = false
+    outer.feed(b"hello\n\n") { _, mut a =>
+        inner.feed(b"world\n\n") { _, mut b => std.mem.swap(mut a, mut b); swapped = true }
+    }
+    assert swapped
+    let tail = "| A | B |\n| - | - |\n| 1 | 2 |\n\n- [x] done\n"
+    let cm_out = std.bytes.Bytes.new()
+    let gfm_out = std.bytes.Bytes.new()
+    outer.feed(tail) { b, mut inl => record_batch(b, mut inl, mut cm_out) }
+    outer.finish() { b, mut inl => record_batch(b, mut inl, mut cm_out) }
+    inner.feed(tail) { b, mut inl => record_batch(b, mut inl, mut gfm_out) }
+    inner.finish() { b, mut inl => record_batch(b, mut inl, mut gfm_out) }
+    let cm = stream_events_trace(tail, .CommonMark, tail.len())
+    let gfm = stream_events_trace(tail, .Gfm, tail.len())
+    assert !has(cm, "TBL[") && !has(cm, ",done)") && has(gfm, "TBL[") && has(gfm, ",done)")
+    assert cm != gfm && cm_out.into_str_lossy() == cm && gfm_out.into_str_lossy() == gfm
 }

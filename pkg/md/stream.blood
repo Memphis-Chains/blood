@@ -160,13 +160,18 @@ priv fn drain_blocks(mut d: Document, mut o: Vec<u8>, on_batch: (Batch, mut Inli
         match d.output {
             .Html { opts } => htm_blocks(mut o, events, s, columns, opts, mut d.scratch),
             .Ansi { width } => ans_blocks(mut o, events, s, columns, width, mut d.first, mut d.scratch.blk),
-            .Events => on_batch(Batch {
-                events,
-                text: s,
-                columns,
-                sources: d.blocks.sources.view_of(),
-                runs: d.blocks.runs.view_of(),
-            }, mut d.scratch.blk),
+            .Events => {
+                // Keep the stream's configured flavor if the callback swaps two `Inlines` values.
+                let flavor = d.scratch.blk.inl.flavor
+                on_batch(Batch {
+                    events,
+                    text: s,
+                    columns,
+                    sources: d.blocks.sources.view_of(),
+                    runs: d.blocks.runs.view_of(),
+                }, mut d.scratch.blk)
+                d.scratch.blk.inl.flavor = flavor
+            }
         }
     }
     clear_blocks(mut d.blocks)
@@ -763,7 +768,7 @@ priv fn finish_scan(mut r: Renderer, mut out: Vec<u8>, on_batch: (Batch, mut Inl
 
 /// The parser state at the beginning of a replayable byte range, owned by `Renderer` so
 /// cross-renderer and cross-document rewind are unrepresentable. The index pass and replay share
-/// the reference book and the single immutable `Flavor`, not unfinished line state.
+/// the reference book and the renderer's `Flavor`, not unfinished line state.
 priv struct Bookmark {
     priv blocks: Blocks
     priv pending: ansi.Pending
@@ -920,8 +925,8 @@ priv fn finish_renderer(
 }
 
 /// Flush the final unterminated line and all open containers. If called during an active index
-/// pass without `rewind`, clears the bookmark and discards unemitted index-pass blocks without
-/// emitting them.
+/// pass without `rewind`, clears the bookmark and discards any unemitted deferred and index-pass
+/// blocks without emitting them. Call `reset` before reusing.
 pub fn Renderer.finish_into(mut r: Renderer, mut out: Vec<u8>) {
     finish_renderer(mut r, mut out, { _, mut _ => {} })
 }
@@ -969,8 +974,9 @@ pub fn EventStream.feed(mut s: EventStream, chunk: [u8], on_batch: (Batch, mut I
 }
 
 /// Flush any final unterminated line, open containers, and deferred batches at EOF. If called
-/// during an active index pass without `rewind`, clears the bookmark and discards unemitted
-/// index-pass blocks without invoking `on_batch`. Subsequent calls after draining emit nothing.
+/// during an active index pass without `rewind`, clears the bookmark and discards any unemitted
+/// deferred and index-pass blocks without invoking `on_batch`. Subsequent calls after draining
+/// emit nothing; call `reset` before reusing.
 pub fn EventStream.finish(mut s: EventStream, on_batch: (Batch, mut Inlines) -> ()) {
     let sink = Vec.with_capacity<u8>(0)
     finish_renderer(mut s.inner, mut sink, on_batch)
