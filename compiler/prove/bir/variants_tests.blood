@@ -470,7 +470,7 @@ test "active-variant check rejects rebound indirect lend, taken tag load, and se
     assert variant_test_rule(m_self, f_self) is .Some(.VariantRange)
 }
 
-test "active-variant check allows disjoint sibling Take and DropSlot drops and tracks holes" {
+test "active-variant check allows sibling Take and DropSlot and blocks whole reads when partial" {
     let m = variant_test_mod(false)
     let p_at = variant_test_place(0, 1, 0, TEST_TY_NEV)
     let p_a = variant_test_place(0, 1, 1, TEST_TY_VEC)
@@ -493,32 +493,21 @@ test "active-variant check allows disjoint sibling Take and DropSlot drops and t
     f_drop_ok.params = [pm.clone()]
     assert variant_test_rule(m, f_drop_ok) is .None
 
-    // Disjoint sibling Take passes; re-reading taken or dropped field fails.
-    for (use_drop, read_same) in [(false, false), (false, true), (true, true)] {
-        let first = if use_drop {
-            variant_test_drop(0, p_a, .None)
-        } else {
-            variant_test_take(2, p_a)
-        }
-        let target = if read_same { p_a.clone() } else { p_b.clone() }
-        let f = vt_fn(
-            [sm.clone()], [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_VEC, TEST_TY_VEC],
-            [
-                variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
-                vt_blk(1, [
-                    first,
-                    vt_inst(.LoadPlace { dst: 3, place: target }),
-                ], variant_test_trap()),
-                vt_blk(2, [], variant_test_trap()),
-            ],
-        )
-        f.params = [pm.clone()]
-        if read_same {
-            assert variant_test_rule(m, f) is .Some(.VariantRange)
-        } else {
-            assert variant_test_rule(m, f) is .None
-        }
-    }
+    // Disjoint sibling Take keeps the enclosing active variant (moved-field checks live in
+    // verify_bir_own_cfg).
+    let f_take_ok = vt_fn(
+        [sm.clone()], [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_VEC, TEST_TY_VEC],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+            vt_blk(1, [
+                variant_test_take(2, p_a),
+                vt_inst(.LoadPlace { dst: 3, place: p_b.clone() }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_take_ok.params = [pm.clone()]
+    assert variant_test_rule(m, f_take_ok) is .None
 
     // Whole-enum load + ExtractEnumField after a sibling drop is rejected.
     let f_whole = vt_fn(
@@ -565,77 +554,36 @@ test "active-variant check allows disjoint sibling Take and DropSlot drops and t
         }
     }
 
-    // Diamond join unions sibling holes: dropped a is rejected, untouched b is accepted.
+    // Diamond join propagates partial: payload projection stays accepted, whole-enum load fails.
     let (pc, sc) = nev_param(1, TEST_TY_BOOL, .Read)
-    for (read_p, expect_ok) in [(p_b.clone(), true), (p_a.clone(), false)] {
+    for whole_read in [false, true] {
+        let b3: Vec<compiler.BirInst> = if whole_read {
+            [
+                vt_inst(.LoadPlace { dst: 3, place: vt_place_of(0) }),
+                vt_inst(.ExtractEnumField {
+                    dst: 4, enum_hash: TEST_DEF_MSG, variant_idx: 1, field_idx: 0, src: 3,
+                }),
+            ]
+        } else {
+            [vt_inst(.LoadPlace { dst: 4, place: p_at.clone() })]
+        }
         let f_join = vt_fn(
             [sm.clone(), sc.clone()],
-            [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_BOOL, TEST_TY_VEC],
+            [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_BOOL, TEST_TY_MSG, TEST_TY_NEV],
             [
                 variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 4),
                 vt_blk(1, [
                     vt_inst(.LoadPlace { dst: 2, place: vt_place_of(1) }),
                 ], .Branch { cond: 2, then_bb: 2, else_bb: 3, weights: .None }),
                 vt_blk(2, [variant_test_drop(0, p_a, .None)], .Jump { target: 3 }),
-                vt_blk(3, [
-                    vt_inst(.LoadPlace { dst: 3, place: read_p.clone() }),
-                ], variant_test_trap()),
+                vt_blk(3, b3, variant_test_trap()),
                 vt_blk(4, [], variant_test_trap()),
             ],
         )
         f_join.params = [pm.clone(), pc.clone()]
-        if expect_ok {
-            assert variant_test_rule(m, f_join) is .None
-        } else {
-            assert variant_test_rule(m, f_join) is .Some(.VariantRange)
-        }
+        let res = variant_test_rule(m, f_join)
+        if whole_read { assert res is .Some(.VariantRange) } else { assert res is .None }
     }
-
-    // Nested tuple sibling drop: pair.0 then pair.1 passes; reading whole pair fails.
-    let m_tup = variant_test_mod(false)
-    m_tup.enums[1].variants[1].fields[1] = variant_test_field("pair", TEST_TY_PAIR)
-    let pp = variant_test_place(0, 1, 1, TEST_TY_PAIR)
-    let pp0 = compiler.BirPlace {
-        root: 0,
-        projections: [
-            .Variant { variant_idx: 1, field_idx: 1, field_ty: TEST_TY_PAIR },
-            .Field { field_idx: 0, field_ty: TEST_TY_VEC },
-        ],
-    }
-    let pp1 = compiler.BirPlace {
-        root: 0,
-        projections: [
-            .Variant { variant_idx: 1, field_idx: 1, field_ty: TEST_TY_PAIR },
-            .Field { field_idx: 1, field_ty: TEST_TY_VEC },
-        ],
-    }
-    let f_tup_ok = vt_fn(
-        [sm.clone()], [TEST_TY_VIEW_MSG, TEST_TY_U8],
-        [
-            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
-            vt_blk(1, [
-                variant_test_drop(0, pp0, .None),
-                variant_test_drop(0, pp1, .None),
-            ], variant_test_trap()),
-            vt_blk(2, [], variant_test_trap()),
-        ],
-    )
-    f_tup_ok.params = [pm.clone()]
-    assert variant_test_rule(m_tup, f_tup_ok) is .None
-
-    let f_tup_bad = vt_fn(
-        [sm.clone()], [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_PAIR],
-        [
-            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
-            vt_blk(1, [
-                variant_test_drop(0, pp0, .None),
-                vt_inst(.LoadPlace { dst: 2, place: pp }),
-            ], variant_test_trap()),
-            vt_blk(2, [], variant_test_trap()),
-        ],
-    )
-    f_tup_bad.params = [pm.clone()]
-    assert variant_test_rule(m_tup, f_tup_bad) is .Some(.VariantRange)
 
     // Nested enum: dropping outer sibling `b` preserves active variant of `inner: OptNev`.
     let m_nest = variant_test_mod(false)
@@ -666,53 +614,6 @@ test "active-variant check allows disjoint sibling Take and DropSlot drops and t
     )
     f_nest.params = [pm]
     assert variant_test_rule(m_nest, f_nest) is .None
-
-    // Inner-variant hole conflict: dropping a plain inner enum's variant 0 blocks variant 1.
-    let m_iv = variant_test_mod(false)
-    let iv_def = m_iv.refs.len().to_u32()
-    m_iv.refs.push(.Layout { id: compiler.layout_hash_str("vt.PlainEither") })
-    let iv_ty = m_iv.types.len().to_u32()
-    m_iv.types.push(.Enum { def: iv_def })
-    m_iv.enums.push(compiler.BirEnumDef {
-        def: iv_def,
-        variants: [
-            compiler.BirVariantDef {
-                name: "Left", fields: [variant_test_field("l", TEST_TY_VEC)], field_ranges: [.None],
-            },
-            compiler.BirVariantDef {
-                name: "Right", fields: [variant_test_field("r", TEST_TY_U64)],
-                field_ranges: [.None],
-            },
-        ],
-        group: [],
-    })
-    m_iv.enums[1].variants[1].fields[1] = variant_test_field("e", iv_ty)
-    let p_left = compiler.BirPlace {
-        root: 0,
-        projections: [
-            .Variant { variant_idx: 1, field_idx: 1, field_ty: iv_ty },
-            .Variant { variant_idx: 0, field_idx: 0, field_ty: TEST_TY_VEC },
-        ],
-    }
-    let p_right = compiler.BirPlace {
-        root: 0,
-        projections: [
-            .Variant { variant_idx: 1, field_idx: 1, field_ty: iv_ty },
-            .Variant { variant_idx: 1, field_idx: 0, field_ty: TEST_TY_U64 },
-        ],
-    }
-    let f_iv = vt_fn(
-        [vt_slot(0, TEST_TY_MSG)], [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_U64],
-        [
-            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
-            vt_blk(1, [
-                variant_test_drop(0, p_left, .None),
-                vt_inst(.LoadPlace { dst: 2, place: p_right }),
-            ], variant_test_trap()),
-            vt_blk(2, [], variant_test_trap()),
-        ],
-    )
-    assert variant_test_rule(m_iv, f_iv) is .Some(.VariantRange)
 
     // Self-alias: dropping inline field `s.0` must invalidate sibling deref `(*s.1)`.
     let m_sa = variant_test_mod(false)
@@ -1073,6 +974,7 @@ test "active-variant check scales linearly on repeated loads, wide switches, dro
     f_drop.params = [pd]
     let st_drop = variant_test_stats(m_drop, f_drop)?
     assert st_drop.inst_steps <= n_drops + 16
+    assert st_drop.place_scan_steps <= n_drops + 16
 
     // 400 local stores across a caller ParamBorrow view deref trigger at most one param scan.
     let n_stores = 400u64
@@ -1110,6 +1012,7 @@ test "active-variant check scales linearly on repeated loads, wide switches, dro
     let st_stores = variant_test_stats(m, f_stores)?
     assert st_stores.param_scans == 1
     assert st_stores.inst_steps <= n_stores + 16
+    assert st_stores.place_scan_steps <= n_stores + 16
 }
 
 test "active-variant check preserves recursive enum regs across non-dropping local fills" {
@@ -1324,4 +1227,143 @@ test "active-variant check preserves recursive enum regs across non-dropping loc
             assert variant_test_rule(m, f) is .Some(.VariantRange)
         }
     }
+}
+
+test "active-variant check accepts lowered NonEmptyVec matches with Cell and linear guards" {
+    let std_src = """
+namespace std;
+pub trait Discard {}
+pub trait Clone {}
+pub trait Copy {}
+pub enum Option<T> { None, Some { value: T } }
+pub enum Result<T, E> { Ok { value: T }, Err { error: E } }
+pub fn buf_new<T>() -> buf<T> = @intrinsic("buf_new")
+pub fn buf_push<T>(mut b: buf<T>, move x: T) = @intrinsic("buf_push")
+pub fn buf_len<T>(b: buf<T>) -> u64 = @intrinsic("buf_len")
+pub struct NonEmptyVec<T> { priv items: buf<T> }
+pub fn NonEmptyVec.one<T>(move x: T) -> NonEmptyVec<T> {
+    let b: buf<T> = buf_new<T>()
+    buf_push<T>(mut b, move x)
+    NonEmptyVec<T> { items: b }
+}
+pub fn NonEmptyVec.len<T>(v: NonEmptyVec<T>) -> u64 { buf_len<T>(v.items) }
+pub struct Vec<T> { priv items: buf<T> }
+pub fn Vec.one<T>(move x: T) -> Vec<T> {
+    let b: buf<T> = buf_new<T>()
+    buf_push<T>(mut b, move x)
+    Vec<T> { items: b }
+}
+pub fn Vec.len<T>(v: Vec<T>) -> u64 { buf_len<T>(v.items) }
+pub fn Vec.dup(v: Vec<u64>) -> Vec<u64> { Vec.one<u64>(buf_len<u64>(v.items)) }
+"""
+    let rt_src = """
+namespace std.rt;
+pub fn buf_flush() {}
+pub fn buf_grow_val(a: u64, b: u64, c: u64, d: u64, e: u64) -> (u64, u64) { (0u64, 0u64) }
+pub fn buf_grow_val_aligned(
+    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64,
+) -> (u64, u64) { (0u64, 0u64) }
+pub fn buf_copy_val_aligned(
+    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64,
+) -> (u64, u64, u64) { (0u64, 0u64, 0u64) }
+pub fn buf_free_sized(a: u64, b: u64, c: u64) {}
+"""
+    let cell_src = """
+namespace std.cell;
+@interior_mut
+pub struct Cell<T> { priv value: T }
+pub fn Cell.new<T>(move value: T) -> Cell<T> { Cell<T> { value } }
+pub fn Cell.get(c: Cell<u64>) -> u64 { c.value }
+"""
+    let app_src = """
+namespace app;
+pub enum Rec { Node { at: std.NonEmptyVec<u64>, next: Rec }, Nil }
+pub enum Tree { Branch { at: std.NonEmptyVec<u64>, left: Tree, right: Tree }, Leaf }
+pub enum Msg { Empty, Text { at: std.NonEmptyVec<u64>, a: std.Vec<u64>, b: std.Vec<u64> } }
+pub linear struct Token { tag: u64 }
+priv fn check_tok(t: Token) -> bool { t.tag == 1 }
+priv fn spend_tok(move t: Token) -> u64 { let Token { tag } = t; tag }
+priv fn id_view(o: std.Option<std.NonEmptyVec<u64>>) -> view std.Option<std.NonEmptyVec<u64>>
+    from { o } { o }
+priv fn view_cell(o: view std.Option<std.NonEmptyVec<u64>>, g: std.cell.Cell<u64>) -> u64 {
+    match o { .Some(v) if g.get() == 1 => v.len(), _ => 0 }
+}
+priv fn borrow_cell(o: std.Option<std.NonEmptyVec<u64>>, g: std.cell.Cell<u64>) -> u64 {
+    match o { .Some(v) if g.get() == 1 => v.len(), _ => 0 }
+}
+priv fn local_view_cell(move o: std.Option<std.NonEmptyVec<u64>>, g: std.cell.Cell<u64>) -> u64 {
+    let vo: view std.Option<std.NonEmptyVec<u64>> = o
+    match vo { .Some(v) if g.get() == 1 => v.len(), _ => 0 }
+}
+priv fn call_view_cell(o: std.Option<std.NonEmptyVec<u64>>, g: std.cell.Cell<u64>) -> u64 {
+    let vo = id_view(o)
+    match vo { .Some(v) if g.get() == 1 => v.len(), _ => 0 }
+}
+priv fn view_linear(o: view std.Option<std.NonEmptyVec<u64>>, t: Token) -> u64 {
+    match o { .Some(v) if check_tok(t) => v.len(), _ => 0 }
+}
+priv fn nested_cell(
+    o: view std.Option<std.Result<std.NonEmptyVec<u64>, u64>>, g: std.cell.Cell<u64>,
+) -> u64 {
+    match o { .Some(.Ok(v)) if g.get() == 1 => v.len(), _ => 0 }
+}
+priv fn or_pat_cell(
+    r: view std.Result<std.NonEmptyVec<u64>, std.NonEmptyVec<u64>>, g: std.cell.Cell<u64>,
+) -> u64 {
+    match r { .Ok(v) | .Err(v) if g.get() == 1 => v.len(), _ => 0 }
+}
+priv fn rec_view_cell(r: view Rec, g: std.cell.Cell<u64>) -> u64 {
+    match r { .Node { at, .. } if g.get() == 1 => at.len(), _ => 0 }
+}
+priv fn rec_borrow_cell(r: Rec, g: std.cell.Cell<u64>) -> u64 {
+    match r { .Node { at, .. } if g.get() == 1 => at.len(), _ => 0 }
+}
+priv fn rec_move_cell(move r: Rec, g: std.cell.Cell<u64>) -> u64 {
+    match r { .Node { at, .. } if g.get() == 1 => at.len(), _ => 0 }
+}
+priv fn tree_borrow(t: Tree) -> u64 {
+    match t { .Branch { at, left, right } => at.len() + tree_borrow(left) + tree_borrow(right),
+        .Leaf => 0 }
+}
+priv fn tree_view(t: view Tree) -> u64 {
+    match t { .Branch { at, left, right } => at.len() + tree_borrow(left) + tree_borrow(right),
+        .Leaf => 0 }
+}
+priv fn msg_drop_guard(m: view Msg) -> u64 {
+    match m { .Text { at, a, .. } if a.dup().len() == 1 => at.len(), _ => 0 }
+}
+priv fn msg_consume(move m: Msg) -> u64 {
+    match m { .Text { at, a, b } => at.len() + a.len() + b.len(), .Empty => 0 }
+}
+pub fn entry() -> u64 {
+    let g = std.cell.Cell.new<u64>(1)
+    let tok = Token { tag: 1 }
+    let o: std.Option<std.NonEmptyVec<u64>> = .Some(std.NonEmptyVec.one<u64>(7))
+    let o2: std.Option<std.NonEmptyVec<u64>> = .Some(std.NonEmptyVec.one<u64>(7))
+    let no: std.Option<std.Result<std.NonEmptyVec<u64>, u64>> =
+        .Some(.Ok(std.NonEmptyVec.one<u64>(7)))
+    let ro: std.Result<std.NonEmptyVec<u64>, std.NonEmptyVec<u64>> =
+        .Err(std.NonEmptyVec.one<u64>(7))
+    let r = Rec.Node { at: std.NonEmptyVec.one<u64>(7), next: .Nil }
+    let tr = Tree.Branch { at: std.NonEmptyVec.one<u64>(7), left: .Leaf, right: .Leaf }
+    let msg = Msg.Text {
+        at: std.NonEmptyVec.one<u64>(7), a: std.Vec.one<u64>(2), b: std.Vec.one<u64>(3),
+    }
+    let s = view_cell(o, g) + borrow_cell(o, g) + local_view_cell(move o2, g)
+        + call_view_cell(o, g) + view_linear(o, tok) + nested_cell(no, g) + or_pat_cell(ro, g)
+        + rec_view_cell(r, g) + rec_borrow_cell(r, g) + rec_move_cell(move r, g)
+        + tree_view(tr) + msg_drop_guard(msg) + msg_consume(move msg)
+    s + spend_tok(move tok)
+}
+"""
+    let m = blood.check.check_k2_link(
+        [("std.blood", std_src), ("rt.blood", rt_src), ("cell.blood", cell_src)],
+        app_src, "app.entry",
+    )?
+    // Confirm std.NonEmptyVec received its canonical marker so the variant pass actually ran.
+    let abi = compiler.abi_memo(m)
+    assert compiler.memo_has_non_empty_vec(m, mut abi)
+    let heap = blood.eval.heap_new()
+    let val = blood.eval.run(m, m.entry, [], mut heap, blood.eval.Budget { max_steps: 400000 })?
+    assert blood.eval.eval_bits(val)? == 16
 }
