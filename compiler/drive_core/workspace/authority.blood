@@ -821,7 +821,7 @@ priv fn pkg_ffi_witness_merge(cur: FfiWitness, add: FfiWitness) -> FfiWitness {
     }
 }
 
-priv fn pkg_allow_ffi_witnesses(found: Vec<PkgFound>, pkgs: Vec<blood.PkgMeta>, idx: PkgDepIndex) -> Vec<FfiWitness> {
+priv fn pkg_allow_ffi_witnesses(found: Vec<PkgFound>, pkgs: Vec<blood.PkgMeta>, ffi_deps: [(u64, u64)]) -> Vec<FfiWitness> {
     let n = found.len()
     let rev: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
     let reach: Vec<FfiWitness> = Vec.with_capacity<FfiWitness>(n)
@@ -839,12 +839,8 @@ priv fn pkg_allow_ffi_witnesses(found: Vec<PkgFound>, pkgs: Vec<blood.PkgMeta>, 
             reach.push(.Absent)
         }
     }
-    for u in 0..n {
-        for d in found[u].manifest.deps {
-            if d.allow_ffi && pkg_dep_index_find(idx, found[u].dir, d) is .Some(v) {
-                rev[v].push(u)
-            }
-        }
+    for (u, v) in ffi_deps {
+        if u < n && v < n { rev[v].push(u) }
     }
     loop (head: u64 = 0u64) {
         if head >= work.len() { break }
@@ -867,36 +863,25 @@ priv fn pkg_allow_ffi_witnesses(found: Vec<PkgFound>, pkgs: Vec<blood.PkgMeta>, 
 /// across ordinary `allow_ffi: true` `deps`) FFI authority, an `ffi` block, or `allow_ffi_deps`.
 /// Kept out of `PkgMeta.allow_ffi_deps` so `test_deps` never widens ordinary non-test
 /// `provide`/`needs` authority.
-priv fn pkg_allow_ffi_test_deps(found: Vec<PkgFound>, pkgs: Vec<blood.PkgMeta>) -> Vec<(blood.PackageId, blood.PackageId)> {
-    let has_candidate = false
-    for r in 0..found.len() {
-        if r >= pkgs.len() || pkgs[r].is_external { continue }
-        for d in found[r].manifest.test_deps {
-            if d.allow_ffi { has_candidate = true; break }
-        }
-        if has_candidate { break }
-    }
-    if !has_candidate { return [] }
-    let idx = pkg_dep_index_build(found)
-    let reach = pkg_allow_ffi_witnesses(found, pkgs, idx)
+priv fn pkg_allow_ffi_test_deps(
+    found: Vec<PkgFound>,
+    pkgs: Vec<blood.PkgMeta>,
+    ffi_deps: [(u64, u64)],
+    ffi_test_deps: [(u64, u64)],
+) -> Vec<(blood.PackageId, blood.PackageId)> {
+    if ffi_test_deps.is_empty() { return [] }
+    let reach = pkg_allow_ffi_witnesses(found, pkgs, ffi_deps)
     let edges: Vec<(blood.PackageId, blood.PackageId)> = []
-    for r in 0..found.len() {
-        if r >= pkgs.len() || pkgs[r].is_external { continue }
-        for d in found[r].manifest.test_deps {
-            if !d.allow_ffi { continue }
-            let Option.Some(j) = pkg_dep_index_find(idx, found[r].dir, d) else { continue }
-            if j >= pkgs.len() || j == r { continue }
-            let dep = pkgs[j]
-            if !(dep.trust is blood.PackageTrust.User) { continue }
-            let has_ffi = match reach[j] {
-                .Absent => false
-                .One(w) => w != r
-                .Many => true
-            }
-            if !has_ffi { continue }
-            let pair = (pkgs[r].id, dep.id)
-            if !edges.contains(pair) { edges.push(pair) }
+    for (r, j) in ffi_test_deps {
+        if r >= pkgs.len() || pkgs[r].is_external || j >= pkgs.len() || j >= reach.len() || j == r { continue }
+        let dep = pkgs[j]
+        if !(dep.trust is blood.PackageTrust.User) { continue }
+        let has_ffi = match reach[j] {
+            .Absent => false
+            .One(w) => w != r
+            .Many => true
         }
+        if has_ffi { edges.push((pkgs[r].id, dep.id)) }
     }
     edges.sort_by(|a: (blood.PackageId, blood.PackageId), b: (blood.PackageId, blood.PackageId)| -> Ordering {
         if a.0.hi != b.0.hi { std.Ord.cmp(a.0.hi, b.0.hi) }
@@ -904,6 +889,7 @@ priv fn pkg_allow_ffi_test_deps(found: Vec<PkgFound>, pkgs: Vec<blood.PkgMeta>) 
         else if a.1.hi != b.1.hi { std.Ord.cmp(a.1.hi, b.1.hi) }
         else { std.Ord.cmp(a.1.lo, b.1.lo) }
     })
+    edges.dedup()
     edges
 }
 

@@ -2354,44 +2354,6 @@ priv fn pkg_dep_index(found: Vec<PkgFound>, from: str, d: DepSpec) -> Option<u64
     }
 }
 
-/// First-match lookup index mirroring [[pkg_dep_index]] for linear-time graph passes over `found`.
-priv struct PkgDepIndex {
-    priv dir_all: Map<str, u64>
-    priv dir_ext: Map<str, u64>
-    priv name_all: Map<str, u64>
-    priv name_ext: Map<str, u64>
-}
-
-priv fn pkg_dep_index_build(found: Vec<PkgFound>) -> PkgDepIndex {
-    let n = found.len()
-    let dir_all = Map.with_capacity<str, u64>(n)
-    let dir_ext = Map.new<str, u64>()
-    let name_all = Map.with_capacity<str, u64>(n)
-    let name_ext = Map.new<str, u64>()
-    for i in 0..n {
-        let dir_key = pkg_join(found[i].dir, ".")
-        let name_key = found[i].manifest.name
-        if !dir_all.contains(dir_key) { let _ = dir_all.insert(dir_key.clone(), i) }
-        if !name_all.contains(name_key) { let _ = name_all.insert(name_key.clone(), i) }
-        if pkg_external_dir(found[i].dir) {
-            if !dir_ext.contains(dir_key) { let _ = dir_ext.insert(dir_key, i) }
-            if !name_ext.contains(name_key) { let _ = name_ext.insert(name_key.clone(), i) }
-        }
-    }
-    PkgDepIndex { dir_all, dir_ext, name_all, name_ext }
-}
-
-priv fn pkg_dep_index_find(idx: PkgDepIndex, from: str, d: DepSpec) -> Option<u64> {
-    let from_ext = pkg_external_dir(from)
-    match d.source {
-        DepSource.Path { path } => {
-            let .Some(want) = pkg_dep_path_confined(from, path) else { return .None }
-            if from_ext { idx.dir_ext.get_cloned(want) } else { idx.dir_all.get_cloned(want) }
-        }
-        _ => if from_ext { idx.name_ext.get_cloned(d.name) } else { idx.name_all.get_cloned(d.name) }
-    }
-}
-
 /// A path a package at `dir` wrote, as the build reads it: under the checkout at `root`, which
 /// `.` leaves checkout-relative. `pkg_link_ok` confined `p` to the package when it was read, so
 /// the join never leaves `dir`.

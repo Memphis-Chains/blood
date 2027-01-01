@@ -169,7 +169,7 @@ test "portable verdict file codec validates strictly and rejects unsafe paths" {
 
         // Sibling prefix (`$db-out/v.bin`) is allowed and round-trips through disk.
         let out_ok = "$sib/v.bin"
-        portable_verdicts_save(out_ok, db, [r_nat.clone(), r_vm.clone()])?
+        portable_verdicts_save(out_ok, db, [r_nat.clone(), r_vm.clone()], .None)?
         assert portable_verdicts_load(out_ok)? == [r_vm.clone(), r_nat.clone()]
 
         // Directory and missing inputs fail closed.
@@ -184,7 +184,7 @@ test "portable verdict file codec validates strictly and rejects unsafe paths" {
         assert (try portable_verdicts_check_output("$dir/newdb-out/v.bin", "$dir/newdb")) is .Ok
         assert (try portable_verdicts_check_output(sib, db)) is .Err
         assert (try portable_verdicts_check_output(out_ok, db, .Some(out_ok.clone()))) is .Err
-        assert (try portable_verdicts_save("$dir/no-such-parent/v.bin", db, [])) is .Err
+        assert (try portable_verdicts_save("$dir/no-such-parent/v.bin", db, [], .None)) is .Err
 
         if !(std.os.target() is .Windows | .Wasm) {
             let in_link = "$sib/link.bin"
@@ -194,6 +194,16 @@ test "portable verdict file codec validates strictly and rejects unsafe paths" {
             let sib_link = "$dir/sib-link"
             std.sys.Fs.symlink(sib, sib_link)?
             assert (try portable_verdicts_check_output("$sib_link/v.bin", db, .Some(out_ok.clone()))) is .Err
+            // Parent alias repointed to the input directory between initial check and save.
+            let other = "$dir/other"
+            std.os.mkdir(other, 0o700)?
+            let cur_link = "$dir/cur-link"
+            std.sys.Fs.symlink(other, cur_link)?
+            assert (try portable_verdicts_check_output("$cur_link/v.bin", db, .Some(out_ok.clone()))) is .Ok
+            std.os.unlink_quiet(cur_link)
+            std.sys.Fs.symlink(sib, cur_link)?
+            assert (try portable_verdicts_save("$cur_link/v.bin", db, [], .Some(out_ok.clone()))) is .Err
+            assert portable_verdicts_load(out_ok)? == [r_vm.clone(), r_nat.clone()]
             let db_link = "$dir/db-link"
             std.sys.Fs.symlink(db, db_link)?
             assert (try portable_verdicts_check_output("$db_link/v.bin", db)) is .Err
@@ -275,8 +285,10 @@ test "portable verdict contradictions force exit 2 and render cleanly in text, d
             portable_expected_pass: true,
             observation: .Some(blood.runner.TestObservation { engine: .Vm, stop, ran: 1u64 }),
         }
-        let vcs = portable_collect_contradictions(K2Receipt { requested_engine: .Auto, choices: [c.clone()] })
+        let rev: Vec<(str, str)> = []
+        let vcs = portable_collect_contradictions(K2Receipt { requested_engine: .Auto, choices: [c.clone()] }, mut rev)
         assert vcs.len() == 1u64 && vcs[0].actual == label && vcs[0].expected == "pass"
+        assert rev == [("1:2", "app.bad")]
         let r = k2_reduce(K2Receipt { choices: [c], verdict_contradictions: vcs })
         assert !r.ok && r.exit_code == 2u8
         let txt = k2_render(r, .Compact)
@@ -498,7 +510,7 @@ test "portable verdict I/O end-to-end export, restore, shadow, revocation, and -
         let .Some(boom_pkey) = r_list.choices[0].portable_hash else { assert false; return }
         let .Some(boom_peng) = r_list.choices[0].engine else { assert false; return }
         let boom_bin = "$dir/boom.bin"
-        portable_verdicts_save(boom_bin, db3, [pv_row(boom_pkey, "app.boom", k2_engine_code(boom_peng), .None, 1u64, r_list.choices[0].limit_ms)])?
+        portable_verdicts_save(boom_bin, db3, [pv_row(boom_pkey, "app.boom", k2_engine_code(boom_peng), .None, 1u64, r_list.choices[0].limit_ms)], .None)?
 
         let r_sh_fail = pv_run_checkout(mut disk, dir, root, db3, id, TestRequest {
             filter: ["boom"], verdict_io: VerdictIo { input: .Some(boom_bin.clone()), check: .Shadow },

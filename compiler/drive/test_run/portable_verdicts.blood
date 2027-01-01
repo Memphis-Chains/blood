@@ -92,6 +92,7 @@ priv struct PortableVerdictStore {
     /// Strictly ascending by `key` (`portable_hash_cmp`).
     priv rows: Vec<PortableVerdictRow> = []
     priv has_input: bool = false
+    priv input: Option<str> = .None
     priv output: Option<str> = .None
     priv check: VerdictCheck = .Trust
 }
@@ -284,13 +285,14 @@ priv fn portable_verdicts_check_output(out_path: str, db: str, in_path: Option<s
     }
 }
 
-/// Validate `out_path` against `db` and atomically write encoded `rows`.
+/// Validate `out_path` against `db` and `in_path`, then atomically write encoded `rows`.
 priv fn portable_verdicts_save(
     out_path: str,
     db: str,
     move rows: Vec<PortableVerdictRow>,
+    in_path: Option<str>,
 ) needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
-    portable_verdicts_check_output(out_path, db)?
+    portable_verdicts_check_output(out_path, db, in_path)?
     let framed = portable_verdicts_encode(move rows)?
     let res = CheckoutFile { path: out_path.clone(), limit: PORTABLE_VERDICT_FILE_LIMIT }.save(framed)
     if res.miss is .Some(why) {
@@ -370,12 +372,13 @@ priv fn portable_pass_outcome(
     }
 }
 
-priv fn portable_collect_contradictions(r: K2Receipt) -> Vec<VerdictContradiction> {
+priv fn portable_collect_contradictions(r: K2Receipt, mut revoke: Vec<(str, str)>) -> Vec<VerdictContradiction> {
     let out: Vec<VerdictContradiction> = []
     for c in r.choices {
         if !c.portable_expected_pass || c.cached || c.refusal is .Some(_) { continue }
         let .Some(o) = c.observation else { continue }
         if portable_pass_outcome(r, c, o) is .Mismatch(actual) {
+            if k2_choice_cacheable(c) { revoke.push((c.id.clone(), c.name.clone())) }
             out.push(VerdictContradiction {
                 name: c.name.clone(),
                 portable_key: c.portable_key.clone(),
