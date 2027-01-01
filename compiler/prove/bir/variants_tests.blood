@@ -1,0 +1,1327 @@
+/// Active-variant provenance tests for multi-variant enums reaching `std.NonEmptyVec`.
+namespace blood.prove
+
+// Extends `nev_mod()` (types 0..12, refs 0..8):
+//   refs:  9 = OptNev, 10 = Msg, 11 = ro_fn, 12 = append_fn
+//   types: 13 = u8, 14 = OptNev (def 9), 15 = view OptNev, 16 = view u64,
+//          17 = Msg (def 10), 18 = view Msg, 19 = (Vec<u64>, Vec<u64>), 20 = u16
+priv const TEST_TY_UNIT: u32 = 0
+priv const TEST_TY_BOOL: u32 = 1
+priv const TEST_TY_U64: u32 = 2
+priv const TEST_TY_BUF: u32 = 3
+priv const TEST_TY_NEV: u32 = 4
+priv const TEST_TY_VEC: u32 = 5
+priv const TEST_TY_IM: u32 = 12
+priv const TEST_TY_U8: u32 = 13
+priv const TEST_TY_OPT: u32 = 14
+priv const TEST_TY_VIEW_OPT: u32 = 15
+priv const TEST_TY_VIEW_U64: u32 = 16
+priv const TEST_TY_MSG: u32 = 17
+priv const TEST_TY_VIEW_MSG: u32 = 18
+priv const TEST_TY_PAIR: u32 = 19
+priv const TEST_TY_U16: u32 = 20
+
+priv const TEST_DEF_OPT: u32 = 9
+priv const TEST_DEF_MSG: u32 = 10
+priv const TEST_DEF_RO: u32 = 11
+priv const TEST_DEF_APPEND: u32 = 12
+priv const TEST_DEF_MUT_MSG: u32 = 13
+priv const TEST_DEF_MUT_OPT: u32 = 14
+
+priv fn variant_test_stub(
+    def: u32, ret: u32, specs: Vec<(u32, compiler.ParamConvention)>,
+) -> compiler.BirFunctionEntry {
+    let params: Vec<compiler.BirParam> = []
+    let slots: Vec<compiler.BirSlot> = []
+    for i in 0..specs.len() {
+        let (ty, conv) = specs[i]
+        let (p, s) = nev_param(i.to_u32(), ty, conv)
+        if ty == TEST_TY_U8 && conv is .Read { s.kind = .ParamValue }
+        params.push(p)
+        slots.push(s)
+    }
+    let f = vt_fn(slots, [], [vt_trap_blk([])])
+    f.def = def
+    f.params = params
+    f.return_type = ret
+    compiler.BirFunctionEntry { def, function: f }
+}
+
+priv fn variant_test_field(name: str, ty: u32) -> compiler.BirField {
+    compiler.BirField { name: name.clone(), ty, align: 0, private: false }
+}
+
+priv fn variant_test_mod(rec: bool) -> compiler.BirModule {
+    let m = nev_mod()
+    m.refs.push(.Layout { id: compiler.layout_hash_str("vt.OptNev") })
+    m.refs.push(.Layout { id: compiler.layout_hash_str("vt.Msg") })
+    m.refs.push(.Callee { sym: nev_sym("vt.ro") })
+    m.refs.push(.Callee { sym: nev_sym("vt.append") })
+    m.refs.push(.Callee { sym: nev_sym("vt.mut_msg") })
+    m.refs.push(.Callee { sym: nev_sym("vt.mut_opt") })
+    m.types.push(.Scalar { scalar: .U8 })
+    m.types.push(.Enum { def: TEST_DEF_OPT })
+    m.types.push(.View { elem: TEST_TY_OPT })
+    m.types.push(.View { elem: TEST_TY_U64 })
+    m.types.push(.Enum { def: TEST_DEF_MSG })
+    m.types.push(.View { elem: TEST_TY_MSG })
+    m.types.push(.Tuple { items: [TEST_TY_VEC, TEST_TY_VEC] })
+    m.types.push(.Scalar { scalar: .U16 })
+    let grp: Vec<u32> = if rec { [TEST_DEF_OPT] } else { [] }
+    m.enums.push(compiler.BirEnumDef {
+        def: TEST_DEF_OPT,
+        variants: [
+            compiler.BirVariantDef { name: "Empty", fields: [], field_ranges: [] },
+            compiler.BirVariantDef {
+                name: "Some",
+                fields: [variant_test_field("v", TEST_TY_NEV)],
+                field_ranges: [.None],
+            },
+        ],
+        group: grp,
+    })
+    m.enums.push(compiler.BirEnumDef {
+        def: TEST_DEF_MSG,
+        variants: [
+            compiler.BirVariantDef { name: "Quit", fields: [], field_ranges: [] },
+            compiler.BirVariantDef {
+                name: "Text",
+                fields: [
+                    variant_test_field("at", TEST_TY_NEV),
+                    variant_test_field("a", TEST_TY_VEC),
+                    variant_test_field("b", TEST_TY_VEC),
+                ],
+                field_ranges: [.None, .None, .None],
+            },
+        ],
+        group: [],
+    })
+    m.functions.push(variant_test_stub(TEST_DEF_RO, TEST_TY_BOOL, [(TEST_TY_U8, .Read)]))
+    m.functions.push(variant_test_stub(
+        TEST_DEF_APPEND, TEST_TY_UNIT, [(TEST_TY_BUF, .Inout), (TEST_TY_VEC, .Read)],
+    ))
+    m.functions.push(variant_test_stub(
+        TEST_DEF_MUT_MSG, TEST_TY_UNIT, [(TEST_TY_BUF, .Inout), (TEST_TY_MSG, .Inout)],
+    ))
+    m.functions.push(variant_test_stub(TEST_DEF_MUT_OPT, TEST_TY_BOOL, [(TEST_TY_OPT, .Inout)]))
+    m
+}
+
+priv fn variant_test_rule(
+    m: compiler.BirModule, f: compiler.BirFunction,
+) -> Option<compiler.VerifyRule> {
+    try {
+        compiler.verify_fn(m, f)?
+        .None
+    } catch {
+        compiler.InvalidBir { rule } => .Some(rule)
+    }
+}
+
+priv fn variant_test_stats(
+    m: compiler.BirModule, f: compiler.BirFunction,
+) -> VariantStats fails { BirFault } {
+    let om = own_memo(m)
+    let cfg = build_bir_cfg_structural(m, f, mut om, true, false)?
+    verify_guarded_enum_variants_stats(m, f, cfg, mut om.abi)?
+}
+
+priv fn variant_test_place(root: u32, variant_idx: u32, field_idx: u64, field_ty: u32)
+    -> compiler.BirPlace
+{
+    compiler.BirPlace {
+        root, projections: [.Variant { variant_idx, field_idx, field_ty }],
+    }
+}
+
+priv fn variant_test_drop(slot: u32, at: compiler.BirPlace, flag: Option<u32>) -> compiler.BirInst {
+    compiler.BirInst {
+        op: .DropSlot { slot },
+        origin: .None,
+        ownership: .Some(.Drop { access: .Root { at: at.clone() }, flag, reuse: .None }),
+        body_start: 0,
+        body_len: 0,
+    }
+}
+
+priv fn variant_test_take(dst: u32, at: compiler.BirPlace) -> compiler.BirInst {
+    compiler.BirInst {
+        op: .LoadPlace { dst, place: at.clone() },
+        origin: .None,
+        ownership: .Some(.Take { dst, access: .Root { at: at.clone() } }),
+        body_start: 0,
+        body_len: 0,
+    }
+}
+
+priv fn variant_test_switch_one(discr: u32, case_val: u64, arm: u32, def_bb: u32)
+    -> compiler.BirTerminator
+{
+    .Switch {
+        discr, discr_ty: .U8,
+        cases: [compiler.BirSwitchCase { case: case_val, block: arm }],
+        default_bb: def_bb,
+    }
+}
+
+priv fn variant_test_trap() -> compiler.BirTerminator {
+    .Trap { kind: .AssertionFailed, origin: .None }
+}
+
+priv fn variant_test_lend_switch_blk(root: u32, enum_hash: u32, arm: u32, def_bb: u32)
+    -> compiler.BirBlock
+{
+    vt_blk(0, [
+        vt_inst(.LendPlace { dst: 0, place: vt_place_of(root) }),
+        vt_inst(.ExtractEnumTag { dst: 1, enum_hash, src: 0 }),
+    ], variant_test_switch_one(1, 1, arm, def_bb))
+}
+
+test "active-variant check enforces provenance on NonEmptyVec enums" {
+    let m = variant_test_mod(false)
+    let some_p = variant_test_place(0, 1, 0, TEST_TY_NEV)
+    let (p_opt, s_opt) = nev_param(0, TEST_TY_OPT, .Read)
+    let (p_nev, s_nev) = nev_param(0, TEST_TY_NEV, .Read)
+
+    // Unguarded ExtractEnumField from Empty and from an unknown parameter.
+    let f_empty = vt_fn([], [TEST_TY_OPT, TEST_TY_NEV], [vt_trap_blk([
+        vt_inst(.MakeEnum { dst: 0, enum_hash: TEST_DEF_OPT, variant_idx: 0, fields: [] }),
+        vt_inst(.ExtractEnumField {
+            dst: 1, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0, src: 0,
+        }),
+    ])])
+    assert variant_test_rule(m, f_empty) is .Some(.VariantRange)
+
+    let f_param = vt_fn([s_opt.clone()], [TEST_TY_OPT, TEST_TY_NEV], [vt_trap_blk([
+        vt_inst(.LoadPlace { dst: 0, place: vt_place_of(0) }),
+        vt_inst(.ExtractEnumField {
+            dst: 1, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0, src: 0,
+        }),
+    ])])
+    f_param.params = [p_opt.clone()]
+    assert variant_test_rule(m, f_param) is .Some(.VariantRange)
+
+    // Unguarded BirProj.Variant LoadPlace.
+    let f_proj = vt_fn([s_opt.clone()], [TEST_TY_NEV], [vt_trap_blk([
+        vt_inst(.LoadPlace { dst: 0, place: some_p.clone() }),
+    ])])
+    f_proj.params = [p_opt.clone()]
+    assert variant_test_rule(m, f_proj) is .Some(.VariantRange)
+
+    // Overwriting slot 0 with Empty between LoadPlace and ExtractEnumTag invalidates the guard.
+    let f_clobber = vt_fn(
+        [s_opt.clone()],
+        [TEST_TY_OPT, TEST_TY_OPT, TEST_TY_U8, TEST_TY_NEV],
+        [
+            vt_blk(0, [
+                vt_inst(.LoadPlace { dst: 0, place: vt_place_of(0) }),
+                vt_inst(.MakeEnum { dst: 1, enum_hash: TEST_DEF_OPT, variant_idx: 0, fields: [] }),
+                vt_inst(.StorePlace { place: vt_place_of(0), src: 1 }),
+                vt_inst(.ExtractEnumTag { dst: 2, enum_hash: TEST_DEF_OPT, src: 0 }),
+            ], variant_test_switch_one(2, 1, 1, 2)),
+            vt_blk(1, [vt_inst(.LoadPlace { dst: 3, place: some_p.clone() })], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_clobber.params = [p_opt.clone()]
+    assert variant_test_rule(m, f_clobber) is .Some(.VariantRange)
+
+    // Loop back-edge clobbering slot 0 invalidates both slot 0 and a pure SSA reg loaded in the
+    // loop and stored into slot 2 after the loop (exercises reg_user_lists re-enqueue).
+    let (p_cond, s_cond) = nev_param(1, TEST_TY_BOOL, .Read)
+    let f_loop = vt_fn(
+        [s_nev.clone(), s_cond, vt_slot(2, TEST_TY_OPT), vt_slot(3, TEST_TY_OPT)],
+        [TEST_TY_NEV, TEST_TY_OPT, TEST_TY_OPT, TEST_TY_OPT, TEST_TY_BOOL, TEST_TY_NEV],
+        [
+            vt_blk(0, [
+                vt_inst(.LoadPlace { dst: 0, place: vt_place_of(0) }),
+                vt_inst(.MakeEnum { dst: 1, enum_hash: TEST_DEF_OPT, variant_idx: 1, fields: [0] }),
+                vt_inst(.StorePlace { place: vt_place_of(2), src: 1 }),
+            ], .Jump { target: 1 }),
+            vt_blk(1, [
+                vt_inst(.LoadPlace { dst: 2, place: vt_place_of(2) }),
+                vt_inst(.MakeEnum { dst: 3, enum_hash: TEST_DEF_OPT, variant_idx: 0, fields: [] }),
+                vt_inst(.StorePlace { place: vt_place_of(2), src: 3 }),
+                vt_inst(.LoadPlace { dst: 4, place: vt_place_of(1) }),
+            ], .Branch { cond: 4, then_bb: 1, else_bb: 2, weights: .None }),
+            vt_blk(2, [
+                vt_inst(.StorePlace { place: vt_place_of(3), src: 2 }),
+            ], .Jump { target: 3 }),
+            vt_blk(3, [
+                vt_inst(.LoadPlace { dst: 5, place: variant_test_place(3, 1, 0, TEST_TY_NEV) }),
+            ], variant_test_trap()),
+        ],
+    )
+    f_loop.params = [p_nev.clone(), p_cond]
+    assert variant_test_rule(m, f_loop) is .Some(.VariantRange)
+
+    // Guarded Switch via explicit case and via sole uncovered default_bb both pass.
+    let f_ok = vt_fn(
+        [s_opt.clone()],
+        [TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_NEV],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_OPT, 1, 2),
+            vt_blk(1, [vt_inst(.LoadPlace { dst: 2, place: some_p.clone() })], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_ok.params = [p_opt.clone()]
+    assert variant_test_rule(m, f_ok) is .None
+
+    let f_def_ok = vt_fn(
+        [s_opt.clone()],
+        [TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_NEV],
+        [
+            vt_blk(0, [
+                vt_inst(.LendPlace { dst: 0, place: vt_place_of(0) }),
+                vt_inst(.ExtractEnumTag { dst: 1, enum_hash: TEST_DEF_OPT, src: 0 }),
+            ], variant_test_switch_one(1, 0, 2, 1)),
+            vt_blk(1, [vt_inst(.LoadPlace { dst: 2, place: some_p.clone() })], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_def_ok.params = [p_opt.clone()]
+    assert variant_test_rule(m, f_def_ok) is .None
+
+    // Exhaustive explicit cases leave default_bb with zero uncovered variants (fails closed).
+    let f_def_none = vt_fn(
+        [s_opt.clone()],
+        [TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_NEV],
+        [
+            vt_blk(0, [
+                vt_inst(.LendPlace { dst: 0, place: vt_place_of(0) }),
+                vt_inst(.ExtractEnumTag { dst: 1, enum_hash: TEST_DEF_OPT, src: 0 }),
+            ], .Switch {
+                discr: 1, discr_ty: .U8,
+                cases: [
+                    compiler.BirSwitchCase { case: 0, block: 2 },
+                    compiler.BirSwitchCase { case: 1, block: 2 },
+                ],
+                default_bb: 1,
+            }),
+            vt_blk(1, [vt_inst(.LoadPlace { dst: 2, place: some_p.clone() })], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_def_none.params = [p_opt.clone()]
+    assert variant_test_rule(m, f_def_none) is .Some(.VariantRange)
+
+    // StorePlace(q, s) then Switch(ExtractEnumTag(s)) guards q even when s was taken from p.
+    let f_store_sw = vt_fn(
+        [vt_slot(0, TEST_TY_OPT), vt_slot(1, TEST_TY_OPT)],
+        [TEST_TY_OPT, TEST_TY_U8, TEST_TY_NEV],
+        [
+            vt_blk(0, [
+                variant_test_take(0, vt_place_of(0)),
+                vt_inst(.StorePlace { place: vt_place_of(1), src: 0 }),
+                vt_inst(.ExtractEnumTag { dst: 1, enum_hash: TEST_DEF_OPT, src: 0 }),
+            ], variant_test_switch_one(1, 1, 1, 2)),
+            vt_blk(1, [
+                vt_inst(.LoadPlace { dst: 2, place: variant_test_place(1, 1, 0, TEST_TY_NEV) }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    assert variant_test_rule(m, f_store_sw) is .None
+
+    // Deep store/load chain (6 hops) plus 20-hop Copy chain from MakeEnum(Some) passes.
+    let regs: Vec<u32> = [TEST_TY_NEV, TEST_TY_OPT]
+    let insts: Vec<compiler.BirInst> = [
+        vt_inst(.LoadPlace { dst: 0, place: vt_place_of(0) }),
+        vt_inst(.MakeEnum { dst: 1, enum_hash: TEST_DEF_OPT, variant_idx: 1, fields: [0] }),
+    ]
+    let cur = 1u32
+    for _ in 0..6 {
+        insts.push(vt_inst(.StorePlace { place: vt_place_of(1), src: cur }))
+        let nxt = regs.len().to_u32()
+        regs.push(TEST_TY_OPT)
+        insts.push(vt_inst(.LoadPlace { dst: nxt, place: vt_place_of(1) }))
+        cur = nxt
+    }
+    for _ in 0..20 {
+        let nxt = regs.len().to_u32()
+        regs.push(TEST_TY_OPT)
+        insts.push(vt_inst(.Copy { dst: nxt, src: cur }))
+        cur = nxt
+    }
+    let out_r = regs.len().to_u32()
+    regs.push(TEST_TY_NEV)
+    insts.push(vt_inst(.ExtractEnumField {
+        dst: out_r, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0, src: cur,
+    }))
+    let f_chain = vt_fn([s_nev.clone(), vt_slot(1, TEST_TY_OPT)], regs, [vt_trap_blk(insts)])
+    f_chain.params = [p_nev.clone()]
+    assert variant_test_rule(m, f_chain) is .None
+
+    // Recursive enum: unguarded TakeRec fails, ReadRecTag-guarded TakeRec passes.
+    let m_rec = variant_test_mod(true)
+    let f_rec_bad = vt_fn([vt_slot(0, TEST_TY_OPT)], [TEST_TY_NEV], [vt_trap_blk([
+        vt_inst(.TakeRec {
+            dst: 0, owner: 0, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0,
+        }),
+    ])])
+    assert variant_test_rule(m_rec, f_rec_bad) is .Some(.VariantRange)
+
+    let f_rec_ok = vt_fn(
+        [vt_slot(0, TEST_TY_OPT)], [TEST_TY_U8, TEST_TY_NEV],
+        [
+            vt_blk(0, [
+                vt_inst(.ReadRecTag { dst: 0, enum_hash: TEST_DEF_OPT, place: vt_place_of(0) }),
+            ], variant_test_switch_one(0, 1, 1, 2)),
+            vt_blk(1, [
+                vt_inst(.TakeRec {
+                    dst: 1, owner: 0, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0,
+                }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    assert variant_test_rule(m_rec, f_rec_ok) is .None
+
+    // Unguarded StorePlace into a sibling plain variant is rejected.
+    let m_sib = variant_test_mod(false)
+    m_sib.enums[0].variants[0] = compiler.BirVariantDef {
+        name: "Raw", fields: [variant_test_field("r", TEST_TY_U64)], field_ranges: [.None],
+    }
+    let f_sib = vt_fn(
+        [s_nev, vt_slot(1, TEST_TY_OPT)],
+        [TEST_TY_NEV, TEST_TY_OPT, TEST_TY_U64],
+        [vt_trap_blk([
+            vt_inst(.LoadPlace { dst: 0, place: vt_place_of(0) }),
+            vt_inst(.MakeEnum { dst: 1, enum_hash: TEST_DEF_OPT, variant_idx: 1, fields: [0] }),
+            vt_inst(.StorePlace { place: vt_place_of(1), src: 1 }),
+            nev_u64(2, 0),
+            vt_inst(.StorePlace { place: variant_test_place(1, 0, 0, TEST_TY_U64), src: 2 }),
+        ])],
+    )
+    f_sib.params = [p_nev]
+    assert variant_test_rule(m_sib, f_sib) is .Some(.VariantRange)
+}
+
+test "active-variant check rejects rebound indirect lend, taken tag load, and self-rec write" {
+    let m = variant_test_mod(false)
+    let (p_nev, s_nev) = nev_param(0, TEST_TY_NEV, .Read)
+    let deref_opt = compiler.BirPlace {
+        root: 3, projections: [.Deref { elem_ty: TEST_TY_OPT, mutable: false }],
+    }
+    let f_rebind = vt_fn(
+        [s_nev.clone(), vt_slot(1, TEST_TY_OPT), vt_slot(2, TEST_TY_OPT),
+            vt_slot(3, TEST_TY_VIEW_OPT)],
+        [TEST_TY_OPT, TEST_TY_NEV, TEST_TY_OPT, TEST_TY_VIEW_OPT,
+            TEST_TY_VIEW_OPT, TEST_TY_VIEW_OPT, TEST_TY_NEV],
+        [vt_trap_blk([
+            vt_inst(.MakeEnum { dst: 0, enum_hash: TEST_DEF_OPT, variant_idx: 0, fields: [] }),
+            vt_inst(.StorePlace { place: vt_place_of(1), src: 0 }),
+            vt_inst(.LoadPlace { dst: 1, place: vt_place_of(0) }),
+            vt_inst(.MakeEnum { dst: 2, enum_hash: TEST_DEF_OPT, variant_idx: 1, fields: [1] }),
+            vt_inst(.StorePlace { place: vt_place_of(2), src: 2 }),
+            vt_inst(.LendPlace { dst: 3, place: vt_place_of(1) }),
+            vt_inst(.StorePlace { place: vt_place_of(3), src: 3 }),
+            vt_inst(.LendPlace { dst: 4, place: deref_opt }),
+            vt_inst(.LendPlace { dst: 5, place: vt_place_of(2) }),
+            vt_inst(.StorePlace { place: vt_place_of(3), src: 5 }),
+            vt_inst(.ExtractEnumField {
+                dst: 6, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0, src: 4,
+            }),
+        ])],
+    )
+    f_rebind.params = [p_nev.clone()]
+    assert variant_test_rule(m, f_rebind) is .Some(.VariantRange)
+
+    // LoadPlace paired with Take cannot guard a later read of the same slot.
+    let f_take_tag = vt_fn(
+        [vt_slot(0, TEST_TY_OPT)], [TEST_TY_OPT, TEST_TY_U8, TEST_TY_NEV],
+        [
+            vt_blk(0, [
+                variant_test_take(0, vt_place_of(0)),
+                vt_inst(.ExtractEnumTag { dst: 1, enum_hash: TEST_DEF_OPT, src: 0 }),
+            ], variant_test_switch_one(1, 1, 1, 2)),
+            vt_blk(1, [
+                vt_inst(.LoadPlace { dst: 2, place: variant_test_place(0, 1, 0, TEST_TY_NEV) }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    assert variant_test_rule(m, f_take_tag) is .Some(.VariantRange)
+
+    // Self-recursive enum with empty group (has_cells == true): TakeRec invalidates reg 2.
+    let m_self = variant_test_mod(false)
+    m_self.enums[0].variants[1].fields.push(variant_test_field("next", TEST_TY_OPT))
+    m_self.enums[0].variants[1].field_ranges.push(.None)
+    let f_self = vt_fn(
+        [s_nev, vt_slot(1, TEST_TY_OPT)],
+        [TEST_TY_OPT, TEST_TY_NEV, TEST_TY_OPT, TEST_TY_NEV, TEST_TY_NEV],
+        [vt_trap_blk([
+            vt_inst(.MakeEnum { dst: 0, enum_hash: TEST_DEF_OPT, variant_idx: 0, fields: [] }),
+            vt_inst(.LoadPlace { dst: 1, place: vt_place_of(0) }),
+            vt_inst(.ConstructRec {
+                dst: 2, enum_hash: TEST_DEF_OPT, variant_idx: 1, fields: [1, 0],
+            }),
+            vt_inst(.StorePlace { place: vt_place_of(1), src: 2 }),
+            vt_inst(.TakeRec {
+                dst: 3, owner: 1, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0,
+            }),
+            vt_inst(.ExtractEnumField {
+                dst: 4, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0, src: 2,
+            }),
+        ])],
+    )
+    f_self.params = [p_nev]
+    assert variant_test_rule(m_self, f_self) is .Some(.VariantRange)
+}
+
+test "active-variant check allows disjoint sibling Take and DropSlot drops and tracks holes" {
+    let m = variant_test_mod(false)
+    let p_at = variant_test_place(0, 1, 0, TEST_TY_NEV)
+    let p_a = variant_test_place(0, 1, 1, TEST_TY_VEC)
+    let p_b = variant_test_place(0, 1, 2, TEST_TY_VEC)
+    let (pm, sm) = nev_param(0, TEST_TY_MSG, .Move)
+
+    // Sibling DropSlot+Drop of a then b then reading at succeeds.
+    let f_drop_ok = vt_fn(
+        [sm.clone()], [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_NEV],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+            vt_blk(1, [
+                variant_test_drop(0, p_a, .None),
+                variant_test_drop(0, p_b, .None),
+                vt_inst(.LoadPlace { dst: 2, place: p_at.clone() }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_drop_ok.params = [pm.clone()]
+    assert variant_test_rule(m, f_drop_ok) is .None
+
+    // Disjoint sibling Take passes; re-reading taken or dropped field fails.
+    for (use_drop, read_same) in [(false, false), (false, true), (true, true)] {
+        let first = if use_drop {
+            variant_test_drop(0, p_a, .None)
+        } else {
+            variant_test_take(2, p_a)
+        }
+        let target = if read_same { p_a.clone() } else { p_b.clone() }
+        let f = vt_fn(
+            [sm.clone()], [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_VEC, TEST_TY_VEC],
+            [
+                variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+                vt_blk(1, [
+                    first,
+                    vt_inst(.LoadPlace { dst: 3, place: target }),
+                ], variant_test_trap()),
+                vt_blk(2, [], variant_test_trap()),
+            ],
+        )
+        f.params = [pm.clone()]
+        if read_same {
+            assert variant_test_rule(m, f) is .Some(.VariantRange)
+        } else {
+            assert variant_test_rule(m, f) is .None
+        }
+    }
+
+    // Whole-enum load + ExtractEnumField after a sibling drop is rejected.
+    let f_whole = vt_fn(
+        [sm.clone()], [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_MSG, TEST_TY_NEV],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+            vt_blk(1, [
+                variant_test_drop(0, p_a, .None),
+                vt_inst(.LoadPlace { dst: 2, place: vt_place_of(0) }),
+                vt_inst(.ExtractEnumField {
+                    dst: 3, enum_hash: TEST_DEF_MSG, variant_idx: 1, field_idx: 0, src: 2,
+                }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_whole.params = [pm.clone()]
+    assert variant_test_rule(m, f_whole) is .Some(.VariantRange)
+
+    // Whole-slot DropSlot invalidates sibling reads; flagged/mismatched drops fail CopyType.
+    for (bad_drop, expect_var) in [
+        (vt_inst(.DropSlot { slot: 0 }), true),
+        (variant_test_drop(0, vt_place_of(0), .None), true),
+        (variant_test_drop(0, p_a, .Some(0)), false),
+        (variant_test_drop(1, p_a, .None), false),
+    ] {
+        let f_bad = vt_fn(
+            [sm.clone(), vt_slot(1, TEST_TY_U64)],
+            [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_VEC],
+            [
+                variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+                vt_blk(1, [
+                    bad_drop.clone(),
+                    vt_inst(.LoadPlace { dst: 2, place: p_b.clone() }),
+                ], variant_test_trap()),
+                vt_blk(2, [], variant_test_trap()),
+            ],
+        )
+        f_bad.params = [pm.clone()]
+        if expect_var {
+            assert variant_test_rule(m, f_bad) is .Some(.VariantRange)
+        } else {
+            assert variant_test_rule(m, f_bad) is .Some(.CopyType)
+        }
+    }
+
+    // Diamond join unions sibling holes: dropped a is rejected, untouched b is accepted.
+    let (pc, sc) = nev_param(1, TEST_TY_BOOL, .Read)
+    for (read_p, expect_ok) in [(p_b.clone(), true), (p_a.clone(), false)] {
+        let f_join = vt_fn(
+            [sm.clone(), sc.clone()],
+            [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_BOOL, TEST_TY_VEC],
+            [
+                variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 4),
+                vt_blk(1, [
+                    vt_inst(.LoadPlace { dst: 2, place: vt_place_of(1) }),
+                ], .Branch { cond: 2, then_bb: 2, else_bb: 3, weights: .None }),
+                vt_blk(2, [variant_test_drop(0, p_a, .None)], .Jump { target: 3 }),
+                vt_blk(3, [
+                    vt_inst(.LoadPlace { dst: 3, place: read_p.clone() }),
+                ], variant_test_trap()),
+                vt_blk(4, [], variant_test_trap()),
+            ],
+        )
+        f_join.params = [pm.clone(), pc.clone()]
+        if expect_ok {
+            assert variant_test_rule(m, f_join) is .None
+        } else {
+            assert variant_test_rule(m, f_join) is .Some(.VariantRange)
+        }
+    }
+
+    // Nested tuple sibling drop: pair.0 then pair.1 passes; reading whole pair fails.
+    let m_tup = variant_test_mod(false)
+    m_tup.enums[1].variants[1].fields[1] = variant_test_field("pair", TEST_TY_PAIR)
+    let pp = variant_test_place(0, 1, 1, TEST_TY_PAIR)
+    let pp0 = compiler.BirPlace {
+        root: 0,
+        projections: [
+            .Variant { variant_idx: 1, field_idx: 1, field_ty: TEST_TY_PAIR },
+            .Field { field_idx: 0, field_ty: TEST_TY_VEC },
+        ],
+    }
+    let pp1 = compiler.BirPlace {
+        root: 0,
+        projections: [
+            .Variant { variant_idx: 1, field_idx: 1, field_ty: TEST_TY_PAIR },
+            .Field { field_idx: 1, field_ty: TEST_TY_VEC },
+        ],
+    }
+    let f_tup_ok = vt_fn(
+        [sm.clone()], [TEST_TY_VIEW_MSG, TEST_TY_U8],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+            vt_blk(1, [
+                variant_test_drop(0, pp0, .None),
+                variant_test_drop(0, pp1, .None),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_tup_ok.params = [pm.clone()]
+    assert variant_test_rule(m_tup, f_tup_ok) is .None
+
+    let f_tup_bad = vt_fn(
+        [sm.clone()], [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_PAIR],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+            vt_blk(1, [
+                variant_test_drop(0, pp0, .None),
+                vt_inst(.LoadPlace { dst: 2, place: pp }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_tup_bad.params = [pm.clone()]
+    assert variant_test_rule(m_tup, f_tup_bad) is .Some(.VariantRange)
+
+    // Nested enum: dropping outer sibling `b` preserves active variant of `inner: OptNev`.
+    let m_nest = variant_test_mod(false)
+    m_nest.enums[1].variants[1].fields[1] = variant_test_field("inner", TEST_TY_OPT)
+    let p_inner = variant_test_place(0, 1, 1, TEST_TY_OPT)
+    let p_inner_v = compiler.BirPlace {
+        root: 0,
+        projections: [
+            .Variant { variant_idx: 1, field_idx: 1, field_ty: TEST_TY_OPT },
+            .Variant { variant_idx: 1, field_idx: 0, field_ty: TEST_TY_NEV },
+        ],
+    }
+    let f_nest = vt_fn(
+        [sm.clone()],
+        [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_NEV],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 3),
+            vt_blk(1, [
+                vt_inst(.LendPlace { dst: 2, place: p_inner }),
+                vt_inst(.ExtractEnumTag { dst: 3, enum_hash: TEST_DEF_OPT, src: 2 }),
+            ], variant_test_switch_one(3, 1, 2, 3)),
+            vt_blk(2, [
+                variant_test_drop(0, p_b, .None),
+                vt_inst(.LoadPlace { dst: 4, place: p_inner_v }),
+            ], variant_test_trap()),
+            vt_blk(3, [], variant_test_trap()),
+        ],
+    )
+    f_nest.params = [pm]
+    assert variant_test_rule(m_nest, f_nest) is .None
+
+    // Inner-variant hole conflict: dropping a plain inner enum's variant 0 blocks variant 1.
+    let m_iv = variant_test_mod(false)
+    let iv_def = m_iv.refs.len().to_u32()
+    m_iv.refs.push(.Layout { id: compiler.layout_hash_str("vt.PlainEither") })
+    let iv_ty = m_iv.types.len().to_u32()
+    m_iv.types.push(.Enum { def: iv_def })
+    m_iv.enums.push(compiler.BirEnumDef {
+        def: iv_def,
+        variants: [
+            compiler.BirVariantDef {
+                name: "Left", fields: [variant_test_field("l", TEST_TY_VEC)], field_ranges: [.None],
+            },
+            compiler.BirVariantDef {
+                name: "Right", fields: [variant_test_field("r", TEST_TY_U64)],
+                field_ranges: [.None],
+            },
+        ],
+        group: [],
+    })
+    m_iv.enums[1].variants[1].fields[1] = variant_test_field("e", iv_ty)
+    let p_left = compiler.BirPlace {
+        root: 0,
+        projections: [
+            .Variant { variant_idx: 1, field_idx: 1, field_ty: iv_ty },
+            .Variant { variant_idx: 0, field_idx: 0, field_ty: TEST_TY_VEC },
+        ],
+    }
+    let p_right = compiler.BirPlace {
+        root: 0,
+        projections: [
+            .Variant { variant_idx: 1, field_idx: 1, field_ty: iv_ty },
+            .Variant { variant_idx: 1, field_idx: 0, field_ty: TEST_TY_U64 },
+        ],
+    }
+    let f_iv = vt_fn(
+        [vt_slot(0, TEST_TY_MSG)], [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_U64],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+            vt_blk(1, [
+                variant_test_drop(0, p_left, .None),
+                vt_inst(.LoadPlace { dst: 2, place: p_right }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    assert variant_test_rule(m_iv, f_iv) is .Some(.VariantRange)
+
+    // Self-alias: dropping inline field `s.0` must invalidate sibling deref `(*s.1)`.
+    let m_sa = variant_test_mod(false)
+    let sa_ty = m_sa.types.len().to_u32()
+    m_sa.types.push(.Tuple { items: [TEST_TY_OPT, TEST_TY_VIEW_OPT] })
+    let s0 = compiler.BirPlace {
+        root: 0, projections: [.Field { field_idx: 0, field_ty: TEST_TY_OPT }],
+    }
+    let s1 = compiler.BirPlace {
+        root: 0, projections: [.Field { field_idx: 1, field_ty: TEST_TY_VIEW_OPT }],
+    }
+    let s1_some = compiler.BirPlace {
+        root: 0,
+        projections: [
+            .Field { field_idx: 1, field_ty: TEST_TY_VIEW_OPT },
+            .Deref { elem_ty: TEST_TY_OPT, mutable: false },
+            .Variant { variant_idx: 1, field_idx: 0, field_ty: TEST_TY_NEV },
+        ],
+    }
+    let f_sa = vt_fn(
+        [vt_slot(0, sa_ty)],
+        [TEST_TY_VIEW_OPT, TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_NEV],
+        [
+            vt_blk(0, [
+                vt_inst(.LendPlace { dst: 0, place: s0.clone() }),
+                vt_inst(.StorePlace { place: s1.clone(), src: 0 }),
+                vt_inst(.LoadPlace { dst: 1, place: s1 }),
+                vt_inst(.ExtractEnumTag { dst: 2, enum_hash: TEST_DEF_OPT, src: 1 }),
+            ], variant_test_switch_one(2, 1, 1, 2)),
+            vt_blk(1, [
+                variant_test_drop(0, s0, .None),
+                vt_inst(.LoadPlace { dst: 3, place: s1_some }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    assert variant_test_rule(m_sa, f_sa) is .Some(.VariantRange)
+}
+
+test "active-variant check spares unexposed ParamSink across calls and rejects exposed ones" {
+    let m = variant_test_mod(false)
+    let p_at = variant_test_place(0, 1, 0, TEST_TY_NEV)
+    let p_a = variant_test_place(0, 1, 1, TEST_TY_VEC)
+    let (pm, sm) = nev_param(0, TEST_TY_MSG, .Move)
+    let (po, so) = nev_param(1, TEST_TY_BUF, .Inout)
+
+    // Unexposed ParamSink survives mutating call on `out` reading `m.Text.a`, then drops `a`.
+    for (exported, with_im, expose_msg, with_raw, expect_ok) in [
+        (false, false, false, false, true),
+        (false, true, false, false, true),
+        (true, false, false, false, false),
+        (false, false, true, false, false),
+        (false, false, false, true, false),
+    ] {
+        let slots: Vec<compiler.BirSlot> = [sm.clone(), so.clone()]
+        if with_im { slots.push(vt_slot(2, TEST_TY_IM)) }
+        let msg_arg = if expose_msg {
+            compiler.BirCallArg.ByPlace { place: vt_place_of(0), convention: .Inout }
+        } else {
+            compiler.BirCallArg.ByPlace { place: p_a.clone(), convention: .Read }
+        }
+        let b1: Vec<compiler.BirInst> = [
+            vt_inst(.Call {
+                dst: 2, callee: if expose_msg { TEST_DEF_MUT_MSG } else { TEST_DEF_APPEND },
+                args: [
+                    .ByPlace { place: vt_place_of(1), convention: .Inout },
+                    msg_arg,
+                ],
+            }),
+            variant_test_drop(0, p_a, .None),
+            vt_inst(.LoadPlace { dst: 3, place: p_at.clone() }),
+        ]
+        if with_raw {
+            let u64_slot = slots.len().to_u32()
+            slots.push(vt_slot(u64_slot, TEST_TY_U64))
+            b1.push(vt_inst(.AtomicAddr { dst: 4, place: vt_place_of(u64_slot) }))
+        }
+        let f = vt_fn(
+            slots,
+            [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_UNIT, TEST_TY_NEV, TEST_TY_U64],
+            [
+                variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+                vt_blk(1, b1, variant_test_trap()),
+                vt_blk(2, [], variant_test_trap()),
+            ],
+        )
+        f.params = [pm.clone(), po.clone()]
+        if exported { f.export_name = .Some("c_entry") }
+        if expect_ok {
+            assert variant_test_rule(m, f) is .None
+        } else {
+            assert variant_test_rule(m, f) is .Some(.VariantRange)
+        }
+    }
+
+    // Read-only call preserves ParamBorrow (including recursive enums); Inout call rejects.
+    let m_rec = variant_test_mod(true)
+    for (is_rec, is_mut, expect_ok) in [
+        (false, false, true), (true, false, true), (false, true, false),
+    ] {
+        let conv: compiler.ParamConvention = if is_mut { .Inout } else { .Read }
+        let (pp, sp) = nev_param(0, TEST_TY_OPT, conv)
+        let arg = if is_mut {
+            compiler.BirCallArg.ByPlace { place: vt_place_of(0), convention: .Inout }
+        } else {
+            compiler.BirCallArg.ByValue { reg: 1, convention: .Read }
+        }
+        let f = vt_fn(
+            [sp], [TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_BOOL, TEST_TY_NEV],
+            [
+                variant_test_lend_switch_blk(0, TEST_DEF_OPT, 1, 2),
+                vt_blk(1, [
+                    vt_inst(.Call {
+                        dst: 2, callee: if is_mut { TEST_DEF_MUT_OPT } else { TEST_DEF_RO },
+                        args: [arg],
+                    }),
+                    vt_inst(.LoadPlace { dst: 3, place: variant_test_place(0, 1, 0, TEST_TY_NEV) }),
+                ], variant_test_trap()),
+                vt_blk(2, [], variant_test_trap()),
+            ],
+        )
+        f.params = [pp]
+        let res = if is_rec { variant_test_rule(m_rec, f) } else { variant_test_rule(m, f) }
+        if expect_ok {
+            assert res is .None
+        } else {
+            assert res is .Some(.VariantRange)
+        }
+    }
+}
+
+test "active-variant check distinguishes aliasing vs disjoint local stores across view deref" {
+    let m = variant_test_mod(false)
+    let deref_some = compiler.BirPlace {
+        root: 0,
+        projections: [
+            .Deref { elem_ty: TEST_TY_OPT, mutable: false },
+            .Variant { variant_idx: 1, field_idx: 0, field_ty: TEST_TY_NEV },
+        ],
+    }
+    let f_alias = vt_fn(
+        [vt_slot(0, TEST_TY_VIEW_OPT), vt_slot(1, TEST_TY_OPT)],
+        [TEST_TY_VIEW_OPT, TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_OPT, TEST_TY_NEV],
+        [
+            vt_blk(0, [
+                vt_inst(.LendPlace { dst: 0, place: vt_place_of(1) }),
+                vt_inst(.StorePlace { place: vt_place_of(0), src: 0 }),
+                vt_inst(.LoadPlace { dst: 1, place: vt_place_of(0) }),
+                vt_inst(.ExtractEnumTag { dst: 2, enum_hash: TEST_DEF_OPT, src: 1 }),
+            ], variant_test_switch_one(2, 1, 1, 2)),
+            vt_blk(1, [
+                vt_inst(.MakeEnum { dst: 3, enum_hash: TEST_DEF_OPT, variant_idx: 0, fields: [] }),
+                vt_inst(.StorePlace { place: vt_place_of(1), src: 3 }),
+                vt_inst(.LoadPlace { dst: 4, place: deref_some.clone() }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    assert variant_test_rule(m, f_alias) is .Some(.VariantRange)
+
+    let f_disjoint = vt_fn(
+        [vt_slot(0, TEST_TY_VIEW_OPT), vt_slot(1, TEST_TY_OPT), vt_slot(2, TEST_TY_U64)],
+        [TEST_TY_VIEW_OPT, TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_U64, TEST_TY_NEV,
+            TEST_TY_VIEW_U64],
+        [
+            vt_blk(0, [
+                vt_inst(.LendPlace { dst: 0, place: vt_place_of(1) }),
+                vt_inst(.StorePlace { place: vt_place_of(0), src: 0 }),
+                vt_inst(.LoadPlace { dst: 1, place: vt_place_of(0) }),
+                vt_inst(.ExtractEnumTag { dst: 2, enum_hash: TEST_DEF_OPT, src: 1 }),
+            ], variant_test_switch_one(2, 1, 1, 2)),
+            vt_blk(1, [
+                nev_u64(3, 9),
+                vt_inst(.StorePlace { place: vt_place_of(2), src: 3 }),
+                vt_inst(.LoadPlace { dst: 4, place: deref_some.clone() }),
+                vt_inst(.LendPlace { dst: 5, place: vt_place_of(2) }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    assert variant_test_rule(m, f_disjoint) is .None
+
+    let (pv, sv) = nev_param(0, TEST_TY_VIEW_OPT, .Read)
+    for (rewrite, expect_ok) in [(false, true), (true, false)] {
+        let b0: Vec<compiler.BirInst> = [vt_inst(.LendPlace { dst: 0, place: vt_place_of(1) })]
+        if rewrite { b0.push(vt_inst(.StorePlace { place: vt_place_of(0), src: 0 })) }
+        b0.push(vt_inst(.LoadPlace { dst: 1, place: vt_place_of(0) }))
+        b0.push(vt_inst(.ExtractEnumTag { dst: 2, enum_hash: TEST_DEF_OPT, src: 1 }))
+        let fp = vt_fn(
+            [sv.clone(), vt_slot(1, TEST_TY_OPT)],
+            [TEST_TY_VIEW_OPT, TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_OPT, TEST_TY_NEV],
+            [
+                vt_blk(0, b0, variant_test_switch_one(2, 1, 1, 2)),
+                vt_blk(1, [
+                    vt_inst(.MakeEnum {
+                        dst: 3, enum_hash: TEST_DEF_OPT, variant_idx: 0, fields: [],
+                    }),
+                    vt_inst(.StorePlace { place: vt_place_of(1), src: 3 }),
+                    vt_inst(.LoadPlace { dst: 4, place: deref_some.clone() }),
+                ], variant_test_trap()),
+                vt_blk(2, [], variant_test_trap()),
+            ],
+        )
+        fp.params = [pv.clone()]
+        if expect_ok {
+            assert variant_test_rule(m, fp) is .None
+        } else {
+            assert variant_test_rule(m, fp) is .Some(.VariantRange)
+        }
+    }
+
+    // Sole-written local copy of a caller view (or local LendPlace) survives a non-dropping Fill
+    // of a disjoint same-type slot, including recursive enums; writing the lent root or a second
+    // distinct source register fails.
+    let m_rec = variant_test_mod(true)
+    let deref_s1 = compiler.BirPlace { root: 1, projections: deref_some.projections.clone() }
+    for (from_local, hit_root, multi_src, expect_ok) in [
+        (false, false, false, true),
+        (true, false, false, true),
+        (true, true, false, false),
+        (false, false, true, false),
+    ] {
+        let s0 = if from_local { vt_slot(0, TEST_TY_OPT) } else { sv.clone() }
+        let s1 = compiler.BirSlot {
+            id: 1, name: "v", ty: TEST_TY_VIEW_OPT, kind: .Local,
+            ownership: if from_local { .LendingTemp { loan: 0 } } else { .Ordinary },
+        }
+        let target: u32 = if hit_root { 0 } else { 2 }
+        let b0: Vec<compiler.BirInst> = [
+            if from_local {
+                vt_inst(.LendPlace { dst: 0, place: vt_place_of(0) })
+            } else {
+                vt_inst(.LoadPlace { dst: 0, place: vt_place_of(0) })
+            },
+            vt_inst(.StorePlace { place: vt_place_of(1), src: 0 }),
+            vt_inst(.LendPlace { dst: 1, place: vt_place_of(2) }),
+        ]
+        if multi_src { b0.push(vt_inst(.StorePlace { place: vt_place_of(1), src: 1 })) }
+        b0.push(vt_inst(.LoadPlace { dst: 2, place: vt_place_of(1) }))
+        b0.push(vt_inst(.ExtractEnumTag { dst: 3, enum_hash: TEST_DEF_OPT, src: 2 }))
+        let fill_t = compiler.BirInst {
+            op: .StorePlace { place: vt_place_of(target), src: 4 },
+            origin: .None,
+            ownership: .Some(.Fill {
+                access: .Root { at: vt_place_of(target) }, src: .Acquire { reg: 4 },
+            }),
+            body_start: 0,
+            body_len: 0,
+        }
+        let fv = vt_fn(
+            [s0, s1, vt_slot(2, TEST_TY_OPT)],
+            [TEST_TY_VIEW_OPT, TEST_TY_VIEW_OPT, TEST_TY_VIEW_OPT, TEST_TY_U8,
+                TEST_TY_OPT, TEST_TY_NEV],
+            [
+                vt_blk(0, b0, variant_test_switch_one(3, 1, 1, 2)),
+                vt_blk(1, [
+                    vt_inst(.MakeEnum {
+                        dst: 4, enum_hash: TEST_DEF_OPT, variant_idx: 0, fields: [],
+                    }),
+                    fill_t,
+                    vt_inst(.LoadPlace { dst: 5, place: deref_s1.clone() }),
+                ], variant_test_trap()),
+                vt_blk(2, [], variant_test_trap()),
+            ],
+        )
+        if !from_local { fv.params = [pv.clone()] }
+        let res = variant_test_rule(m_rec, fv)
+        if expect_ok { assert res is .None } else { assert res is .Some(.VariantRange) }
+    }
+}
+
+test "active-variant check scales linearly on repeated loads, wide switches, drops, and stores" {
+    let m = variant_test_mod(false)
+    let (p_opt, s_opt) = nev_param(0, TEST_TY_OPT, .Read)
+    let some_p = variant_test_place(0, 1, 0, TEST_TY_NEV)
+
+    // 2000 consecutive guarded loads of the same payload in one block.
+    let n_loads = 2000u64
+    let regs: Vec<u32> = [TEST_TY_VIEW_OPT, TEST_TY_U8]
+    let loads: Vec<compiler.BirInst> = Vec.with_capacity(n_loads)
+    for _ in 0..n_loads {
+        let r = regs.len().to_u32()
+        regs.push(TEST_TY_NEV)
+        loads.push(vt_inst(.LoadPlace { dst: r, place: some_p.clone() }))
+    }
+    let f_loads = vt_fn(
+        [s_opt], regs,
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_OPT, 1, 2),
+            vt_blk(1, loads, variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_loads.params = [p_opt]
+    let st_loads = variant_test_stats(m, f_loads)?
+    assert st_loads.inst_steps <= n_loads + 16
+    assert st_loads.switch_case_steps == 1
+
+    // 400-variant Switch (U16 tag) where every arm reads its own payload.
+    let n_arms = 400u64
+    let m_wide = variant_test_mod(false)
+    let vars: Vec<compiler.BirVariantDef> = Vec.with_capacity(n_arms)
+    let cases: Vec<compiler.BirSwitchCase> = Vec.with_capacity(n_arms)
+    let wregs: Vec<u32> = [TEST_TY_VIEW_OPT, TEST_TY_U16]
+    let wblks: Vec<compiler.BirBlock> = Vec.with_capacity(n_arms + 2)
+    let trap_bb = (n_arms + 1).to_u32()
+    for i in 0..n_arms {
+        vars.push(compiler.BirVariantDef {
+            name: "V$i", fields: [variant_test_field("v", TEST_TY_NEV)], field_ranges: [.None],
+        })
+        cases.push(compiler.BirSwitchCase { case: i, block: (i + 1).to_u32() })
+    }
+    m_wide.enums[0].variants = vars
+    wblks.push(vt_blk(0, [
+        vt_inst(.LendPlace { dst: 0, place: vt_place_of(0) }),
+        vt_inst(.ExtractEnumTag { dst: 1, enum_hash: TEST_DEF_OPT, src: 0 }),
+    ], .Switch { discr: 1, discr_ty: .U16, cases, default_bb: trap_bb }))
+    for i in 0..n_arms {
+        let r = wregs.len().to_u32()
+        wregs.push(TEST_TY_NEV)
+        wblks.push(vt_blk((i + 1).to_u32(), [
+            vt_inst(.LoadPlace {
+                dst: r, place: variant_test_place(0, i.to_u32(), 0, TEST_TY_NEV),
+            }),
+        ], variant_test_trap()))
+    }
+    wblks.push(vt_blk(trap_bb, [], variant_test_trap()))
+    let (pw, sw) = nev_param(0, TEST_TY_OPT, .Read)
+    let f_wide = vt_fn([sw], wregs, wblks)
+    f_wide.params = [pw]
+    let st_wide = variant_test_stats(m_wide, f_wide)?
+    assert st_wide.switch_case_steps == n_arms
+    assert st_wide.inst_steps <= n_arms + 16
+
+    // 400 sibling DropSlot+Drop instructions in one arm.
+    let n_drops = 400u64
+    let m_drop = variant_test_mod(false)
+    let dfields: Vec<compiler.BirField> = [variant_test_field("at", TEST_TY_NEV)]
+    let dranges: Vec<Option<compiler.WrappingRange>> = [.None]
+    let dinsts: Vec<compiler.BirInst> = Vec.with_capacity(n_drops + 1)
+    for i in 0..n_drops {
+        dfields.push(variant_test_field("f$i", TEST_TY_VEC))
+        dranges.push(.None)
+        dinsts.push(variant_test_drop(0, variant_test_place(0, 1, i + 1, TEST_TY_VEC), .None))
+    }
+    dinsts.push(vt_inst(.LoadPlace { dst: 2, place: variant_test_place(0, 1, 0, TEST_TY_NEV) }))
+    m_drop.enums[1].variants[1].fields = dfields
+    m_drop.enums[1].variants[1].field_ranges = dranges
+    let (pd, sd) = nev_param(0, TEST_TY_MSG, .Move)
+    let f_drop = vt_fn(
+        [sd], [TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_NEV],
+        [
+            variant_test_lend_switch_blk(0, TEST_DEF_MSG, 1, 2),
+            vt_blk(1, dinsts, variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_drop.params = [pd]
+    let st_drop = variant_test_stats(m_drop, f_drop)?
+    assert st_drop.inst_steps <= n_drops + 16
+
+    // 400 local stores across a caller ParamBorrow view deref trigger at most one param scan.
+    let n_stores = 400u64
+    let (pv, sv) = nev_param(0, TEST_TY_VIEW_OPT, .Read)
+    let sinsts: Vec<compiler.BirInst> = [
+        vt_inst(.MakeEnum { dst: 3, enum_hash: TEST_DEF_OPT, variant_idx: 0, fields: [] }),
+    ]
+    for _ in 0..n_stores {
+        sinsts.push(vt_inst(.StorePlace { place: vt_place_of(1), src: 3 }))
+    }
+    sinsts.push(vt_inst(.LoadPlace {
+        dst: 4,
+        place: compiler.BirPlace {
+            root: 0,
+            projections: [
+                .Deref { elem_ty: TEST_TY_OPT, mutable: false },
+                .Variant { variant_idx: 1, field_idx: 0, field_ty: TEST_TY_NEV },
+            ],
+        },
+    }))
+    let f_stores = vt_fn(
+        [sv, vt_slot(1, TEST_TY_OPT)],
+        [TEST_TY_VIEW_OPT, TEST_TY_VIEW_OPT, TEST_TY_U8, TEST_TY_OPT, TEST_TY_NEV],
+        [
+            vt_blk(0, [
+                vt_inst(.LendPlace { dst: 0, place: vt_place_of(1) }),
+                vt_inst(.LoadPlace { dst: 1, place: vt_place_of(0) }),
+                vt_inst(.ExtractEnumTag { dst: 2, enum_hash: TEST_DEF_OPT, src: 1 }),
+            ], variant_test_switch_one(2, 1, 1, 2)),
+            vt_blk(1, sinsts, variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    f_stores.params = [pv]
+    let st_stores = variant_test_stats(m, f_stores)?
+    assert st_stores.param_scans == 1
+    assert st_stores.inst_steps <= n_stores + 16
+}
+
+test "active-variant check preserves recursive enum regs across non-dropping local fills" {
+    let m_rec = variant_test_mod(false)
+    m_rec.enums[0].variants[1].fields.push(variant_test_field("left", TEST_TY_OPT))
+    m_rec.enums[0].variants[1].field_ranges.push(.None)
+    m_rec.enums[0].variants[1].fields.push(variant_test_field("right", TEST_TY_OPT))
+    m_rec.enums[0].variants[1].field_ranges.push(.None)
+    let view_nev = m_rec.types.len().to_u32()
+    m_rec.types.push(.View { elem: TEST_TY_NEV })
+    let (pr, sr) = nev_param(0, TEST_TY_OPT, .Move)
+
+    // Destructuring a taken recursive enum into address-exposed locals via Fill preserves reg 0,
+    // including when a sibling local has the same recursive enum type.
+    for (use_fill, store_self, expect_ok) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let fill_at = compiler.BirInst {
+            op: .StorePlace { place: vt_place_of(1), src: 2 },
+            origin: .None,
+            ownership: if use_fill {
+                .Some(.Fill { access: .Root { at: vt_place_of(1) }, src: .Acquire { reg: 2 } })
+            } else { .None },
+            body_start: 0,
+            body_len: 0,
+        }
+        let left_src = if store_self { 0u32 } else { 3u32 }
+        let fill_left = compiler.BirInst {
+            op: .StorePlace { place: vt_place_of(2), src: left_src },
+            origin: .None,
+            ownership: if use_fill {
+                .Some(.Fill {
+                    access: .Root { at: vt_place_of(2) }, src: .Acquire { reg: left_src },
+                })
+            } else { .None },
+            body_start: 0,
+            body_len: 0,
+        }
+        let f = vt_fn(
+            [sr.clone(), vt_slot(1, TEST_TY_NEV), vt_slot(2, TEST_TY_OPT)],
+            [TEST_TY_OPT, TEST_TY_U8, TEST_TY_NEV, TEST_TY_OPT, TEST_TY_OPT,
+                view_nev, TEST_TY_VIEW_OPT],
+            [
+                vt_blk(0, [
+                    variant_test_take(0, vt_place_of(0)),
+                    vt_inst(.ExtractEnumTag { dst: 1, enum_hash: TEST_DEF_OPT, src: 0 }),
+                ], variant_test_switch_one(1, 1, 1, 2)),
+                vt_blk(1, [
+                    vt_inst(.ExtractEnumField {
+                        dst: 2, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0, src: 0,
+                    }),
+                    fill_at,
+                    vt_inst(.ExtractEnumField {
+                        dst: 3, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 1, src: 0,
+                    }),
+                    fill_left,
+                    vt_inst(.ExtractEnumField {
+                        dst: 4, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 2, src: 0,
+                    }),
+                    vt_inst(.LendPlace { dst: 5, place: vt_place_of(1) }),
+                    vt_inst(.LendPlace { dst: 6, place: vt_place_of(2) }),
+                ], variant_test_trap()),
+                vt_blk(2, [], variant_test_trap()),
+            ],
+        )
+        f.params = [pr.clone()]
+        if expect_ok {
+            assert variant_test_rule(m_rec, f) is .None
+        } else {
+            assert variant_test_rule(m_rec, f) is .Some(.VariantRange)
+        }
+    }
+
+    // Whole-slot unannotated store into a LendingTemp slot does not drop, so a disjoint view deref
+    // survives it; a projected store into a LendingTemp slot stays conservative and fails.
+    let m_lt = variant_test_mod(false)
+    let lt_slot = compiler.BirSlot {
+        id: 2, name: "lt", ty: TEST_TY_VEC, kind: .Temp, ownership: .LendingTemp { loan: 0 },
+    }
+    let lt_view = m_lt.types.len().to_u32()
+    m_lt.types.push(.View { elem: TEST_TY_VEC })
+    let d_a = compiler.BirPlace {
+        root: 0,
+        projections: [
+            .Deref { elem_ty: TEST_TY_MSG, mutable: false },
+            .Variant { variant_idx: 1, field_idx: 1, field_ty: TEST_TY_VEC },
+        ],
+    }
+    let d_b = compiler.BirPlace {
+        root: 0,
+        projections: [
+            .Deref { elem_ty: TEST_TY_MSG, mutable: false },
+            .Variant { variant_idx: 1, field_idx: 2, field_ty: TEST_TY_VEC },
+        ],
+    }
+    let f_lt = vt_fn(
+        [vt_slot(0, TEST_TY_VIEW_MSG), vt_slot(1, TEST_TY_MSG), lt_slot],
+        [TEST_TY_VIEW_MSG, TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_VEC, TEST_TY_VEC, lt_view],
+        [
+            vt_blk(0, [
+                vt_inst(.LendPlace { dst: 0, place: vt_place_of(1) }),
+                vt_inst(.StorePlace { place: vt_place_of(0), src: 0 }),
+                vt_inst(.LoadPlace { dst: 1, place: vt_place_of(0) }),
+                vt_inst(.ExtractEnumTag { dst: 2, enum_hash: TEST_DEF_MSG, src: 1 }),
+            ], variant_test_switch_one(2, 1, 1, 2)),
+            vt_blk(1, [
+                vt_inst(.LoadPlace { dst: 3, place: d_a.clone() }),
+                vt_inst(.StorePlace { place: vt_place_of(2), src: 3 }),
+                vt_inst(.LoadPlace { dst: 4, place: d_b.clone() }),
+                vt_inst(.LendPlace { dst: 5, place: vt_place_of(2) }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    assert variant_test_rule(m_lt, f_lt) is .None
+
+    // Projected store into a LendingTemp pair stays conservative and fails.
+    let lt_pair = compiler.BirSlot {
+        id: 2, name: "ltp", ty: TEST_TY_PAIR, kind: .Temp, ownership: .LendingTemp { loan: 0 },
+    }
+    let lt_p0 = compiler.BirPlace {
+        root: 2, projections: [.Field { field_idx: 0, field_ty: TEST_TY_VEC }],
+    }
+    let f_lt_proj = vt_fn(
+        [vt_slot(0, TEST_TY_VIEW_MSG), vt_slot(1, TEST_TY_MSG), lt_pair],
+        [TEST_TY_VIEW_MSG, TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_VEC, TEST_TY_VEC, lt_view],
+        [
+            vt_blk(0, [
+                vt_inst(.LendPlace { dst: 0, place: vt_place_of(1) }),
+                vt_inst(.StorePlace { place: vt_place_of(0), src: 0 }),
+                vt_inst(.LoadPlace { dst: 1, place: vt_place_of(0) }),
+                vt_inst(.ExtractEnumTag { dst: 2, enum_hash: TEST_DEF_MSG, src: 1 }),
+            ], variant_test_switch_one(2, 1, 1, 2)),
+            vt_blk(1, [
+                vt_inst(.LoadPlace { dst: 3, place: d_a.clone() }),
+                vt_inst(.StorePlace { place: lt_p0.clone(), src: 3 }),
+                vt_inst(.LoadPlace { dst: 4, place: d_b.clone() }),
+                vt_inst(.LendPlace { dst: 5, place: lt_p0 }),
+            ], variant_test_trap()),
+            vt_blk(2, [], variant_test_trap()),
+        ],
+    )
+    assert variant_test_rule(m_lt, f_lt_proj) is .Some(.VariantRange)
+
+    // Dropping a disjoint local Vec<u64> keeps a view Msg deref; dropping local buf<Msg> fails.
+    let buf_msg = m_lt.types.len().to_u32()
+    m_lt.types.push(.Buf { elem: TEST_TY_MSG })
+    let view_buf_msg = m_lt.types.len().to_u32()
+    m_lt.types.push(.View { elem: buf_msg })
+    for (drop_msg, expect_ok) in [(false, true), (true, false)] {
+        let dty = if drop_msg { buf_msg } else { TEST_TY_VEC }
+        let vty = if drop_msg { view_buf_msg } else { lt_view }
+        let f_dr = vt_fn(
+            [vt_slot(0, TEST_TY_VIEW_MSG), vt_slot(1, TEST_TY_MSG), vt_slot(2, dty)],
+            [TEST_TY_VIEW_MSG, TEST_TY_VIEW_MSG, TEST_TY_U8, TEST_TY_VEC, vty],
+            [
+                vt_blk(0, [
+                    vt_inst(.LendPlace { dst: 0, place: vt_place_of(1) }),
+                    vt_inst(.StorePlace { place: vt_place_of(0), src: 0 }),
+                    vt_inst(.LoadPlace { dst: 1, place: vt_place_of(0) }),
+                    vt_inst(.ExtractEnumTag { dst: 2, enum_hash: TEST_DEF_MSG, src: 1 }),
+                ], variant_test_switch_one(2, 1, 1, 2)),
+                vt_blk(1, [
+                    vt_inst(.DropSlot { slot: 2 }),
+                    vt_inst(.LoadPlace { dst: 3, place: d_b.clone() }),
+                    vt_inst(.LendPlace { dst: 4, place: vt_place_of(2) }),
+                ], variant_test_trap()),
+                vt_blk(2, [], variant_test_trap()),
+            ],
+        )
+        if expect_ok {
+            assert variant_test_rule(m_lt, f_dr) is .None
+        } else {
+            assert variant_test_rule(m_lt, f_dr) is .Some(.VariantRange)
+        }
+    }
+
+    // A view register guarded by Switch survives a disjoint u64 local store, not an OptNev store.
+    let m = variant_test_mod(false)
+    for (same_ty, expect_ok) in [(false, true), (true, false)] {
+        let local_ty = if same_ty { TEST_TY_OPT } else { TEST_TY_U64 }
+        let lend_ty = if same_ty { TEST_TY_VIEW_OPT } else { TEST_TY_VIEW_U64 }
+        let mk_val = if same_ty {
+            vt_inst(.MakeEnum { dst: 2, enum_hash: TEST_DEF_OPT, variant_idx: 0, fields: [] })
+        } else {
+            nev_u64(2, 5)
+        }
+        let f = vt_fn(
+            [vt_slot(0, TEST_TY_VIEW_OPT), vt_slot(1, local_ty)],
+            [TEST_TY_VIEW_OPT, TEST_TY_U8, local_ty, TEST_TY_NEV, lend_ty],
+            [
+                vt_blk(0, [
+                    vt_inst(.LoadPlace { dst: 0, place: vt_place_of(0) }),
+                    vt_inst(.ExtractEnumTag { dst: 1, enum_hash: TEST_DEF_OPT, src: 0 }),
+                ], variant_test_switch_one(1, 1, 1, 2)),
+                vt_blk(1, [
+                    mk_val,
+                    vt_inst(.StorePlace { place: vt_place_of(1), src: 2 }),
+                    vt_inst(.ExtractEnumField {
+                        dst: 3, enum_hash: TEST_DEF_OPT, variant_idx: 1, field_idx: 0, src: 0,
+                    }),
+                    vt_inst(.LendPlace { dst: 4, place: vt_place_of(1) }),
+                ], variant_test_trap()),
+                vt_blk(2, [], variant_test_trap()),
+            ],
+        )
+        if expect_ok {
+            assert variant_test_rule(m, f) is .None
+        } else {
+            assert variant_test_rule(m, f) is .Some(.VariantRange)
+        }
+    }
+}

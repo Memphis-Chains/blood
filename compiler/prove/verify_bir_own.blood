@@ -4681,9 +4681,7 @@ priv fn own_switch_narrow_subject(
     let .Some(ei) = compiler.memo_enum_row(om.abi, def) else { return .None }
     if ei.to_u64() >= m.enums.len() { return .None }
     let e = m.enums[ei.to_u64()]
-    if e.variants.len() < 2 { return .None }
-    if !compiler.scalar_is(discr_ty, compiler.enum_tag_reg_scalar(e)) { return .None }
-    if !vb_int_scalar_bits_fit(discr_ty, e.variants.len() - 1) { return .None }
+    if !switch_discr_matches_enum(e, discr_ty) { return .None }
     let dt = f.reg_types[du].to_u64()
     if dt >= nt || !compiler.node_has_scalar(m.types[dt], discr_ty) { return .None }
     for j in (src_ii + 1)..ni {
@@ -4738,16 +4736,16 @@ priv fn own_switch_narrow_prepare(
     own_switch_clear_marks(mut narrow)
     if narrow.sw_mark.len() == 0 { narrow.sw_mark = std.buf.filled<SwitchMark>(nb, .Unseen) }
     let covered = std.buf.filled<bool>(nv, false)
-    for c in cases {
-        if !vb_int_scalar_bits_fit(discr_ty, c.case) {
-            own_switch_clear_marks(mut narrow)
-            return std.u32.MAX
+    let cases_ok = switch_scan_cases(nv, discr_ty, cases, mut covered, |block, var_opt| {
+        let nonlin = match var_opt {
+            .Some(vi) => own_variant_non_linear(e.variants[vi.to_u64()], om.linear_types, nt)
+            .None => false
         }
-        let nonlin = if c.case < nv {
-            covered.set(c.case, true)
-            own_variant_non_linear(e.variants[c.case], om.linear_types, nt)
-        } else { false }
-        own_switch_mark_target(mut narrow, nb, c.block, nonlin)
+        own_switch_mark_target(mut narrow, nb, block, nonlin)
+    })
+    if !cases_ok {
+        own_switch_clear_marks(mut narrow)
+        return std.u32.MAX
     }
     let def_saw = false
     let def_ok = for vi in 0..nv {
