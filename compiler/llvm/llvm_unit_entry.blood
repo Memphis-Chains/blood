@@ -535,44 +535,170 @@ priv fn entry_emit_test_args(mut st: DispatchState, args: Vec<EntryTestArg>, tra
     parts
 }
 
-/// A fallible case's own exit block: the tag selects the error name its result enum lays out at
-/// that tag, and the line names the test, the error and the tag. A tag past the named errors
-/// reads "unknown" rather than a stale name.
-priv fn entry_emit_case_fail(mut st: DispatchState, tc: EntryTestCase, dst: u64, tag_ty: str, tag_reg: u32, mut pool: EntryStrPool, windows: bool, is_taped: bool) {
+priv fn entry_error_base(tc: EntryTestCase, at: u64) -> str {
+    if at < tc.error_names.len() { tc.error_names[at].clone() } else { "" }
+}
+
+priv fn entry_error_variant_label(base: str, variant: str) -> str {
+    if variant.is_empty() { return base.clone() }
+    if base.is_empty() { "unknown.${variant}" } else { "${base}.${variant}" }
+}
+
+priv fn entry_emit_zext_i64(mut st: DispatchState, ty: str, reg: u32) -> u32 {
+    if ty == "i64" { return reg }
+    let r = entry_next_reg(mut st)
+    st.out.push("  %r_${r} = zext ${ty} %r_${reg} to i64\n")
+    r
+}
+
+priv fn entry_emit_name_select(
+    mut st: DispatchState, tag64: u32, want: u64, sym: str, fallback: str,
+) -> str {
+    let c = entry_next_reg(mut st)
+    let s = entry_next_reg(mut st)
+    st.out.push("  %r_${c} = icmp eq i64 %r_${tag64}, ${want}\n")
+    st.out.push("  %r_${s} = select i1 %r_${c}, ptr ${sym}, ptr ${fallback}\n")
+    ir_id("%r_", s.to_u64())
+}
+
+priv fn entry_emit_variant_select(
+    mut st: DispatchState, v64: u32, base: str, variants: [str], mut pool: EntryStrPool,
+) -> str {
+    let name = entry_pool_sym(mut pool, "errname", base)
+    for i in 0..variants.len() {
+        let vi = variants.len() - 1 - i
+        if variants[vi].is_empty() { continue }
+        let lbl = entry_error_variant_label(base, variants[vi])
+        let sym = entry_pool_sym(mut pool, "errname", lbl)
+        name = entry_emit_name_select(mut st, v64, vi, sym, name)
+    }
+    name
+}
+
+/// Load the active enum error's discriminant from `res_ptr` and select `Base.Variant` (falling back
+/// to `Base` when a variant has no name or the discriminant is out of range).
+priv fn entry_emit_error_variant_name(
+    mut st: DispatchState, res_ptr: str, base: str, ee: EntryErrorEnum, mut pool: EntryStrPool,
+) -> str {
+    match ee {
+        .Only { variant } =>
+            entry_pool_sym(mut pool, "errname", entry_error_variant_label(base, variant))
+        .Direct { offset, scalar, variants } => {
+            let lty = llvm_scalar(scalar)
+            let ptr_s: str = if offset == 0 {
+                res_ptr.clone()
+            } else {
+                let n = entry_next_tmp(mut st)
+                st.out.push("  %evp_${n} = getelementptr inbounds i8, ptr ${res_ptr}, ")
+                st.out.push("i64 ${offset}\n")
+                ir_id("%evp_", n)
+            }
+            let vr = entry_next_reg(mut st)
+            let al = scalar_layout(scalar).align
+            st.out.push("  %r_${vr} = load ${lty}, ptr ${ptr_s}, align ${al}\n")
+            let v64 = entry_emit_zext_i64(mut st, lty, vr)
+            entry_emit_variant_select(mut st, v64, base, variants.view_of(), mut pool)
+        }
+        .Niche { tag, variants } => {
+            let vr = entry_next_reg(mut st)
+            let n = entry_next_tmp(mut st)
+            let dst_r = ir_id("%r_", vr.to_u64())
+            push_niche_tag_text(mut st.out, tag, res_ptr, ir_id("evn_", n), dst_r)
+            let v64 = entry_emit_zext_i64(mut st, llvm_scalar(tag.logical), vr)
+            entry_emit_variant_select(mut st, v64, base, variants.view_of(), mut pool)
+        }
+    }
+}
+
+/// A fallible case's own exit block: the tag selects the error name (and, for an enum error whose
+/// discriminant lives in `res_ptr`, its variant name, loaded only in that tag's own switch arm)
+/// and prints the test, error, and tag. An unnamed tag reads "unknown" (or "unknown.Variant" when
+/// its enum variant is known) rather than a stale name. Untaped failures redirect stdout to stderr
+/// and finish through `@__blood_fail_report` (matching `push_fail_exit`); taped failures append a
+/// newline and return `i8 1` so the `-p` loop still closes the tape and progress slot.
+priv fn entry_emit_case_fail(
+    mut st: DispatchState, tc: EntryTestCase, dst: u64, tag_ty: str, tag_reg: u32,
+    res_ptr: Option<str>, mut pool: EntryStrPool,
+) {
     let fe = plain_frame()
     emit_ir0(mut st.out, fe, "bb_fail_~:", dst)
-    let t64: u32 = if tag_ty == "i64" { tag_reg } else {
-        let r = entry_next_reg(mut st)
-        emit_ir3(mut st.out, fe, "  ~0 = zext ~1 ~2 to i64\n", 0, ir_id("%r_", r.to_u64()), tag_ty, ir_id("%r_", tag_reg.to_u64()))
-        r
-    }
+    let t64 = entry_emit_zext_i64(mut st, tag_ty, tag_reg)
     let test_sym = entry_pool_sym(mut pool, "testname", tc.name)
-    let name: str = entry_pool_sym(mut pool, "errname", "")
-    for i in 0..tc.error_names.len() {
-        let at = tc.error_names.len() - 1 - i
-        let sym = entry_pool_sym(mut pool, "errname", tc.error_names[at])
-        let c = entry_next_reg(mut st)
-        emit_ir3(mut st.out, fe, "  ~0 = icmp eq i64 ~1, ~2\n", 0, ir_id("%r_", c.to_u64()), ir_id("%r_", t64.to_u64()), ir_id("", at + 1))
-        let s = entry_next_reg(mut st)
-        emit_ir4(mut st.out, fe, "  ~0 = select i1 ~1, ptr ~2, ptr ~3\n", 0, ir_id("%r_", s.to_u64()), ir_id("%r_", c.to_u64()), sym, name)
-        name = ir_id("%r_", s.to_u64())
+    let dyn_arms: Vec<u64> = []
+    if res_ptr is .Some {
+        for at in 0..tc.error_enums.len() {
+            if tc.error_enums[at] is .Some(.Direct | .Niche) { dyn_arms.push(at) }
+        }
     }
-    // A taped failure returns i8 1 so the -p loop still closes the tape/slot and exits 1; an untaped failure exits here.
+    let phi_parts: Vec<str> = []
+    if res_ptr is .Some(rp) && !dyn_arms.is_empty() {
+        st.out.push("  switch i64 %r_${t64}, label %bb_fail_${dst}_def [\n")
+        for at in dyn_arms {
+            st.out.push("    i64 ${at + 1}, label %bb_fail_${dst}_e${at + 1}\n")
+        }
+        st.out.push("  ]\n")
+        for at in dyn_arms {
+            let .Some(ee) = tc.error_enums[at] else { continue }
+            let tag_num = at + 1
+            st.out.push("bb_fail_${dst}_e${tag_num}:\n")
+            let base = entry_error_base(tc, at)
+            let arm_name = entry_emit_error_variant_name(mut st, rp, base, ee, mut pool)
+            st.out.push("  br label %bb_fail_${dst}_print\n")
+            phi_parts.push("[ ${arm_name}, %bb_fail_${dst}_e${tag_num} ]")
+        }
+        st.out.push("bb_fail_${dst}_def:\n")
+    }
+    let count = std.num.max(tc.error_names.len(), tc.error_enums.len())
+    let name = entry_pool_sym(mut pool, "errname", "")
+    for i in 0..count {
+        let at = count - 1 - i
+        let base = entry_error_base(tc, at)
+        let lbl = if at < tc.error_enums.len() {
+            match tc.error_enums[at] {
+                .Some(.Only { variant }) => entry_error_variant_label(base, variant)
+                .Some(.Direct | .Niche) if !phi_parts.is_empty() => continue
+                .Some(.Direct | .Niche) | .None => base
+            }
+        } else { base }
+        if lbl.is_empty() { continue }
+        let sym = entry_pool_sym(mut pool, "errname", lbl)
+        name = entry_emit_name_select(mut st, t64, at + 1, sym, name)
+    }
+    if !phi_parts.is_empty() {
+        st.out.push("  br label %bb_fail_${dst}_print\n")
+        phi_parts.push("[ ${name}, %bb_fail_${dst}_def ]")
+        st.out.push("bb_fail_${dst}_print:\n")
+        let pr = entry_next_reg(mut st)
+        st.out.push("  %r_${pr} = phi ptr ")
+        push_join(mut st.out, phi_parts)
+        st.out.push("\n")
+        name = ir_id("%r_", pr.to_u64())
+    }
+    let windows = target_is_windows(st.target)
     if windows {
         emit_ir3(mut st.out, fe, "  %cfl_~n = call i32 @fflush(ptr null)\n  %cfp_~n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr nonnull %ebuf, i64 512, ptr nonnull @.chk_prop_err_fmt, ptr nonnull ~0, ptr ~1, i64 ~2)\n  %cfbig_~n = icmp sgt i32 %cfp_~n, 511\n  %cfcl_~n = select i1 %cfbig_~n, i32 511, i32 %cfp_~n\n  %cf64_~n = sext i32 %cfcl_~n to i64\n  call void @__blood_rt_write_err(ptr nonnull %ebuf, i64 %cf64_~n)\n", dst, test_sym, name, ir_id("%r_", t64.to_u64()))
     } else {
         emit_ir3(mut st.out, fe, "  %cfl_~n = call i32 @fflush(ptr null)\n  %cfp_~n = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.chk_prop_err_fmt, ptr nonnull ~0, ptr ~1, i64 ~2)\n", dst, test_sym, name, ir_id("%r_", t64.to_u64()))
     }
-    if is_taped {
-        emit_ir0(mut st.out, fe, "  ret i8 1\n", dst)
+    if entry_case_has_tape(tc) {
+        if windows {
+            st.out.push("  call void @__blood_rt_write_err(ptr nonnull @.str_nl, i64 1)\n")
+        } else {
+            let nl = "  %cfnl_~n = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.str_nl)\n"
+            emit_ir0(mut st.out, fe, nl, dst)
+        }
+        st.out.push("  ret i8 1\n")
     } else {
-        emit_ir0(mut st.out, fe, "  call void @_exit(i32 1)\n  unreachable\n", dst)
+        push_stdout_to_stderr(mut st.out, "cf_${dst}", if windows { .Windows } else { .Posix })
+        st.out.push("  call void @__blood_fail_report() #1\n  unreachable\n")
     }
 }
 
-priv fn entry_emit_test_call_block(mut st: DispatchState, idx: u64, tc: EntryTestCase, done: u64, trap_bb: u64, mut pool: EntryStrPool, windows: bool) fails { BodyGap } {
+priv fn entry_emit_test_call_block(
+    mut st: DispatchState, idx: u64, tc: EntryTestCase, done: u64, trap_bb: u64,
+    mut pool: EntryStrPool,
+) fails { BodyGap } {
     let dst = idx + 1
-    let is_taped = entry_case_has_tape(tc)
     let fe = plain_frame()
     emit_ir0(mut st.out, fe, "bb_~:", dst)
     let at_dst = ir_id("%areg_", dst)
@@ -602,7 +728,7 @@ priv fn entry_emit_test_call_block(mut st: DispatchState, idx: u64, tc: EntryTes
             let r_dst = ir_id("%r_", dst)
             emit_ir3(mut st.out, fe, "  ~0 = select i1 true, ~1 ~2, ~1 ~2\n", 0, ir_id("%r_", treg.to_u64()), lty, r_dst)
             emit_ir4(mut st.out, fe, "  switch ~0 ~1, label %bb_fail_~2 [\n    ~0 0, label %bb_~3\n  ]\n", 0, lty, ir_id("%r_", treg.to_u64()), ir_id("", dst), ir_id("", done))
-            entry_emit_case_fail(mut st, tc, dst, lty, treg, mut pool, windows, is_taped)
+            entry_emit_case_fail(mut st, tc, dst, lty, treg, .None, mut pool)
         }
         EntryTestResult.FallibleCoerced { tag, enum_ty, width, .. } => {
             let n1 = entry_next_tmp(mut st)
@@ -618,7 +744,7 @@ priv fn entry_emit_test_call_block(mut st: DispatchState, idx: u64, tc: EntryTes
             emit_ir2(mut st.out, fe, "  %eet_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i32 0\n", n2, enum_ty, at_dst)
             emit_ir4(mut st.out, fe, "  ~0 = load ~1, ptr ~2, align ~3\n", 0, ir_id("%r_", treg.to_u64()), lty, ir_id("%eet_", n2), ir_id("", scalar_layout(tag).size))
             emit_ir4(mut st.out, fe, "  switch ~0 ~1, label %bb_fail_~2 [\n    ~0 0, label %bb_~3\n  ]\n", 0, lty, ir_id("%r_", treg.to_u64()), ir_id("", dst), ir_id("", done))
-            entry_emit_case_fail(mut st, tc, dst, lty, treg, mut pool, windows, is_taped)
+            entry_emit_case_fail(mut st, tc, dst, lty, treg, .Some(at_dst), mut pool)
         }
         EntryTestResult.FallibleSret { tag, enum_ty, .. } => {
             emit_ir2(mut st.out, fe, "  call fastcc void ~0(~1)\n", 0, tc.sym.raw, list)
@@ -628,7 +754,7 @@ priv fn entry_emit_test_call_block(mut st: DispatchState, idx: u64, tc: EntryTes
             emit_ir2(mut st.out, fe, "  %eet_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i32 0\n", n, enum_ty, at_dst)
             emit_ir4(mut st.out, fe, "  ~0 = load ~1, ptr ~2, align ~3\n", 0, ir_id("%r_", treg.to_u64()), lty, ir_id("%eet_", n), ir_id("", scalar_layout(tag).size))
             emit_ir4(mut st.out, fe, "  switch ~0 ~1, label %bb_fail_~2 [\n    ~0 0, label %bb_~3\n  ]\n", 0, lty, ir_id("%r_", treg.to_u64()), ir_id("", dst), ir_id("", done))
-            entry_emit_case_fail(mut st, tc, dst, lty, treg, mut pool, windows, is_taped)
+            entry_emit_case_fail(mut st, tc, dst, lty, treg, .Some(at_dst), mut pool)
         }
         EntryTestResult.FallibleNiche { tag, .. }
         | EntryTestResult.FallibleNicheSret { tag, .. } => {
@@ -646,7 +772,7 @@ priv fn entry_emit_test_call_block(mut st: DispatchState, idx: u64, tc: EntryTes
             let lty = llvm_scalar(tag.logical)
             push_niche_tag_text(mut st.out, tag, at_dst, ir_id("ntg_", n2), ir_id("%r_", treg.to_u64()))
             emit_ir4(mut st.out, fe, "  switch ~0 ~1, label %bb_fail_~2 [\n    ~0 0, label %bb_~3\n  ]\n", 0, lty, ir_id("%r_", treg.to_u64()), ir_id("", dst), ir_id("", done))
-            entry_emit_case_fail(mut st, tc, dst, lty, treg, mut pool, windows, is_taped)
+            entry_emit_case_fail(mut st, tc, dst, lty, treg, .Some(at_dst), mut pool)
         }
     }
 }
@@ -673,7 +799,23 @@ priv fn entry_dispatch_inline_hint(tests: Vec<EntryTestCase>) -> str {
     let ops: u64 = 4
     for i in 0..tests.len() {
         ops = ops + entry_arg_op_count(tests[i].args) + 1
-        if !(tests[i].result is EntryTestResult.Unit) { ops = ops + 4 + 2 * tests[i].error_names.len() }
+        if !(tests[i].result is .Unit) {
+            ops += 4 + 2 * std.num.max(tests[i].error_names.len(), tests[i].error_enums.len())
+            let dyn_n: u64 = 0
+            for eo in tests[i].error_enums {
+                match eo {
+                    .Some(.Direct { variants, .. }) | .Some(.Niche { variants, .. }) => {
+                        dyn_n += 1
+                        ops += 2 + 2 * variants.len()
+                    }
+                    .Some(.Only) | .None => ()
+                }
+            }
+            if dyn_n != 0 {
+                blocks += dyn_n + 2
+                ops += 2
+            }
+        }
     }
     if ops + blocks <= INLINE_LINE { "inlinehint " } else { "" }
 }
@@ -737,7 +879,7 @@ priv fn entry_emit_dispatch_body(dispatch_sym: UnitSym, blame: UnitSym, tests: V
     emit_ir1(mut st.out, fe, "  %r_0 = load i64, ptr %slot_0, align 8~r  switch i64 %r_0, label %bb_~0 [~r", 0, ir_id("", trap_bb))
     for i in 0..n { emit_ir2(mut st.out, fe, "    i64 ~0, label %bb_~1\n", 0, ir_id("", i), ir_id("", i + 1)) }
     emit_ir0(mut st.out, fe, "  ]\n", 0)
-    for i in 0..n { entry_emit_test_call_block(mut st, i, tests[i], done, trap_bb, mut pool, windows)? }
+    for i in 0..n { entry_emit_test_call_block(mut st, i, tests[i], done, trap_bb, mut pool)? }
     let trap_site = intern_site(mut st.traps, st.blame, Option<u32>.None, st.target)
     emit_ir3(mut st.out, fe, "bb_~0:~r  ret i8 0~rbb_~1:~r  call void @__blood_trap_bounds_check(ptr ~2) #1~r  unreachable~r", 0, ir_id("", done), ir_id("", trap_bb), trap_site)
     let p_args: Vec<str> = Vec.new()

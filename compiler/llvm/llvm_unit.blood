@@ -469,12 +469,37 @@ pub enum EntryTestResult {
     /// `() fails { BodyGap, PadErr }`): tag comes from the niche word, `Ok` sits at byte 0.
     FallibleNicheSret { tag: NicheTag, enum_ty: str, size: u64, align: u64 }
 }
-/// The tests' result ABIs in call order, and the one typedef block their result enums need.
-pub struct EntryTestAbis { results: Vec<EntryTestResult>, typedefs: str }
+/// How a test-batch fail block resolves an enum error's variant name from the returned result slot
+/// without printing any payload field (a niche enum reads only its niche word).
+pub enum EntryErrorEnum {
+    /// Single-variant enum: always prints `variant`, with no load from the result slot.
+    Only { variant: str }
+    /// Fieldless or tagged enum discriminant stored at byte `offset` of the result slot.
+    Direct { offset: u64, scalar: BirScalar, variants: Vec<str> }
+    /// Niche-encoded enum whose `tag.offset` is already relative to the result slot.
+    Niche { tag: NicheTag, variants: Vec<str> }
+}
+/// The tests' result ABIs in call order, the one typedef block their result enums need, and each
+/// test's per-error-tag enum variant descriptors (parallel to `results`; each inner `Vec` is
+/// indexed by `tag - 1`, or empty when no error tag is a readable enum).
+pub struct EntryTestAbis {
+    pub results: Vec<EntryTestResult>
+    pub typedefs: str
+    pub error_enums: Vec<Vec<Option<EntryErrorEnum>>>
+}
 /// One test the dispatch runs: its symbol, the name its exit line prints, its case words, its
-/// result ABI, and the name each error tag carries. `error_names` is empty when the program holds
-/// no name for the tags, which only an exit line reads.
-pub struct EntryTestCase { sym: UnitSym, name: str, args: Vec<EntryTestArg>, result: EntryTestResult, error_names: Vec<str>, caller_site: EntryCallerSite }
+/// result ABI, the name each error tag carries, and optional enum-variant readers indexed by
+/// `tag - 1` (empty when none apply). `error_names` is empty when the program holds no name for
+/// the tags, which only an exit line reads.
+pub struct EntryTestCase {
+    pub sym: UnitSym
+    pub name: str
+    pub args: Vec<EntryTestArg>
+    pub result: EntryTestResult
+    pub error_names: Vec<str>
+    pub caller_site: EntryCallerSite
+    pub error_enums: Vec<Option<EntryErrorEnum>> = []
+}
 pub struct EntryBlame { sym: UnitSym, text: str }
 /// Rendered fail-exit support for a fallible `main` entry: typedefs, printers, fail-exit body,
 /// drop glue, and tracked `EmitMeta` (TLS & shared-definition digests).
@@ -581,20 +606,114 @@ priv fn entry_test_emit_syms(m: BirModule) -> EmitSyms {
     es
 }
 
+priv fn entry_error_load_fits(
+    off: u64, scalar: BirScalar, slot_size: u64, slot_align: u64,
+) -> bool {
+    if !is_int(scalar) || bit_width(scalar) > 64 { return false }
+    let sl = scalar_layout(scalar)
+    sl.align > 0 && off <= slot_size && sl.size <= slot_size - off
+        && sl.align <= slot_align && off % sl.align == 0
+}
+
+priv fn entry_error_enum_for(
+    m: BirModule, mut memo: EmitMemo, fen: BirEnumDef, v: u64,
+    result: EntryTestResult, slot: Option<(u64, u64)>,
+) -> Option<EntryErrorEnum> {
+    if fen.variants[v].fields.len() != 1 { return .None }
+    let fty = fen.variants[v].fields[0].ty.to_u64()
+    if fty >= m.types.len() { return .None }
+    let .Enum { def: edef } = m.types[fty] else { return .None }
+    let erow = memo_enum_row(memo.abi, edef) ?? return .None
+    let e = m.enums[erow.to_u64()]
+    // `BirRepr.Tag` covers both `@repr(uN)` and `@repr(C, uN)`; `BirRepr.C` is struct-only.
+    if !(e.repr is .Default | .Tag) || e.variants.all({ ev => ev.name.is_empty() }) {
+        return .None
+    }
+    let el = enum_layout(m, mut memo.abi, edef) ?? return .None
+    if el.encoding is .Uninhabited { return .None }
+    if e.variants.len() == 1 { return .Some(.Only { variant: e.variants[0].name.clone() }) }
+    let (slot_size, slot_align) = slot ?? return .None
+    if is_cell(fen, m, v.to_u32()) || is_cell_niche(m, memo.abi, edef, el) || is_ptr_niche(el) {
+        return .None
+    }
+    let base_off: u64 = match result {
+        .FallibleNiche { tag, .. } | .FallibleNicheSret { tag, .. } => {
+            if v != tag.dataful.to_u64() && el.total.size > tag.offset { return .None }
+            0
+        }
+        .FallibleCoerced | .FallibleSret => {
+            let vi = v.to_u32()
+            let voff = enum_variant_payload_offset(m, mut memo.abi, fen.def, vi) ?? return .None
+            let foff = variant_field_byte_offset(m, mut memo.abi, fen.def, vi, 0) ?? return .None
+            checked_add(voff, foff) ?? return .None
+        }
+        .Unit | .FallibleScalar => return .None
+    }
+    match el.encoding {
+        .Fieldless | .Tagged => {
+            if !entry_error_load_fits(base_off, el.tag, slot_size, slot_align) { return .None }
+            let variants = [ev.name.clone() for ev in e.variants]
+            .Some(.Direct { offset: base_off, scalar: el.tag, variants })
+        }
+        .Niche => {
+            let nt = niche_tag(el, enum_tag_scalar(e), e.variants.len()) ?? return .None
+            let off = checked_add(base_off, nt.offset) ?? return .None
+            if !is_int(nt.logical) || bit_width(nt.logical) > 64 { return .None }
+            if !entry_error_load_fits(off, nt.raw, slot_size, slot_align) { return .None }
+            let variants = [ev.name.clone() for ev in e.variants]
+            .Some(.Niche { tag: NicheTag { offset: off, ..nt }, variants })
+        }
+        .Uninhabited => .None
+    }
+}
+
+priv fn entry_test_error_enums(
+    m: BirModule, mut memo: EmitMemo, f: BirFunction, result: EntryTestResult,
+) -> Vec<Option<EntryErrorEnum>> fails { BodyGap } {
+    let .Some(fen) = f.fails else { return [] }
+    if fen.variants.len() <= 1 { return [] }
+    let slot: Option<(u64, u64)> = match result {
+        .FallibleCoerced { width, .. } => {
+            let sz = layout_or_gap(m, mut memo.abi, f.return_type, "test or entry result")?.size
+            .Some((std.num.min(sz, coerced_width_bytes(width)), 8))
+        }
+        .FallibleSret { size, align, .. } | .FallibleNicheSret { size, align, .. } =>
+            .Some((size, align))
+        .FallibleNiche => match enum_abi_kind(m, mut memo.abi, fen.def) {
+            .Some(.NicheWords { size, .. }) => .Some((size, 8))
+            .Some(.Scalar { scalar, .. }) => .Some((scalar_layout(scalar).size, 8))
+            .Some(.CellPtr | .NullablePtr | .Fieldless | .WordPair | .LargeAggregate)
+            | .None => .None
+        }
+        .Unit | .FallibleScalar => .None
+    }
+    let out: Vec<Option<EntryErrorEnum>> = Vec.with_capacity(fen.variants.len() - 1)
+    let any = false
+    for v in 1..fen.variants.len() {
+        let item = entry_error_enum_for(m, mut memo, fen, v, result, slot)
+        if item is .Some { any = true }
+        out.push(item)
+    }
+    if any { out } else { [] }
+}
+
 priv fn entry_test_abis_in(m: BirModule, mut memo: EmitMemo, tests: Vec<u32>) -> EntryTestAbis fails { BodyGap } {
     memo.arena_drops = Option<bool>.Some(true)
     populate_nominal_layouts(m, mut memo)
     populate_result_enum_tags(m, mut memo)?
     let results: Vec<EntryTestResult> = Vec.new()
+    let error_enums: Vec<Vec<Option<EntryErrorEnum>>> = []
     let roots: Vec<u32> = Vec.new()
     for def in tests {
         let f = m.functions[fn_row_or_gap(memo.abi.functions, def)?].function
-        results.push(entry_test_result(m, mut memo, f)?)
+        let res = entry_test_result(m, mut memo, f)?
+        error_enums.push(entry_test_error_enums(m, mut memo, f, res)?)
+        results.push(res)
         if f.fails is Option.Some { roots.push(f.return_type) }
     }
     let typedefs: str = ""
     push_unit_typedefs(mut typedefs, m, mut memo, roots, Vec.new<u32>(), Vec.new<u32>())?
-    EntryTestAbis { results, typedefs }
+    EntryTestAbis { results, typedefs, error_enums }
 }
 
 /// What a test dispatch reads from the tests it calls: `m` holds one stub per test with its

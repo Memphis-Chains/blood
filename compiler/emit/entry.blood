@@ -262,7 +262,11 @@ priv fn emit_test_cases(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         if callees[i].abi.cold { cold_syms.push(sym.raw.clone()) }
         let tape_mut = emit_test_case_tape_mutable(prog, prog.units[idxs[i]], callees[i].abi)
         if tape_mut is Option.Some { has_tape = true }
-        tests.push(compiler.EntryTestCase { sym, name: cases[i].name.clone(), args: emit_test_args(callees[i].abi, tape_mut)?, result: abis.results[i].clone(), error_names: error_names[i].clone(), caller_site: site })
+        tests.push(compiler.EntryTestCase {
+            sym, name: cases[i].name.clone(), args: emit_test_args(callees[i].abi, tape_mut)?,
+            result: abis.results[i].clone(), error_names: error_names[i].clone(),
+            caller_site: site, error_enums: abis.error_enums[i].clone(),
+        })
     }
     TestEntryAbis { tests, typedefs: abis.typedefs, cold_syms, has_tape }
 }
