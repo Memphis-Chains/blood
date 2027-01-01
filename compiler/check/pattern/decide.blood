@@ -409,7 +409,7 @@ priv fn pat_path_crosses_linear_nominal(env: Env, s: State, path: Vec<VStep>, st
 
 /// Whether an unguarded consuming (`PatInput.Consume`) tag switch may bind from its staged
 /// `PatternRoot` local instead of a `PatCase` register: the switched place must be a whole,
-/// non-parameter, non-`linear` enum `PatternRoot` slot disjoint from active `cases`, and no arm
+/// non-parameter enum `PatternRoot` (`Apart` if `linear`) disjoint from active `cases`; no arm
 /// may switch on a nested linear enum or test/bind across a nested `linear` nominal below `probe`
 /// (since `BodyDomains.opened_roots` only opens nominal `linear` types at a zero-step local root).
 priv fn pat_consume_can_slot_bind(
@@ -433,8 +433,10 @@ priv fn pat_consume_can_slot_bind(
     }
     let rli = root_local.to_u64()
     if rli < s.b.g.header.param_count.to_u64() || rli >= s.b.g.locals.rows.len() { return false }
-    if !(s.b.g.locals.rows[rli].role is blood.LocalRole.PatternRoot) { return false }
-    if !pat_view_is_enum(env, s.b.g.types, on_ty) || blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, on_ty) { return false }
+    let blood.LocalRole.PatternRoot { exit } = s.b.g.locals.rows[rli].role else { return false }
+    if !pat_view_is_enum(env, s.b.g.types, on_ty) { return false }
+    let is_lin = blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, on_ty)
+    if is_lin && !(exit is blood.PatternExit.Apart) { return false }
     for c in cases {
         if pat_same_local(c.place.local, probe.place.local)
             && (pat_prefix(c.place.path, probe.place.path) || pat_prefix(probe.place.path, c.place.path))

@@ -777,10 +777,17 @@ priv fn collect_demanded_leaves(ctx: DemandedLeafCtx, mut m: TypeMemo, mut tree:
                 }
                 blood.SigNode.Enum { variants, ownership } => {
                     if ownership.is_linear() {
-                        if at.open { return }
-                        mark_descendants(mut tree, at.base, DescendantMark.Linear(LinearShell.Enum))
-                        leaf_push_owner(ctx, m, at, true, mut out)?
-                        return
+                        if !at.open {
+                            let mark = DescendantMark.Linear(LinearShell.Enum)
+                            mark_descendants(mut tree, at.base, mark)
+                            leaf_push_owner(ctx, m, at, true, mut out)?
+                            return
+                        }
+                        if at.home == 0
+                            && linear_bits_shell(ctx.g, ctx.types, ctx.env, mut m, at.ty)
+                        {
+                            return
+                        }
                     }
                     if tm_enum_has_cells(ctx.types, ctx.env, mut m, id) {
                         mark_descendants(mut tree, at.base, DescendantMark.Cell)
@@ -841,4 +848,67 @@ priv fn root_taken_apart(g: blood.cfg.Cfg, i: u64) -> bool {
         blood.LocalRole.PatternRoot { exit: blood.PatternExit.Apart } => true
         _ => false
     }
+}
+
+@derive(Copy)
+priv enum RootSwitchKind { Unseen, ViewOnly, ByValue }
+
+/// Classifies each local by how `Term.Switch` reads its whole root: `ViewOnly` when every switch
+/// on it is a same-block `Lend` producing `TyNode.View` (unguarded consuming `slot_bind`), and
+/// `ByValue` if any switch reads it by value (such as a guarded match, which
+/// `live_narrowed_enum_roots` skips). Built lazily once per body when a `linear enum` root appears.
+priv fn collect_root_switches(g: blood.cfg.Cfg) -> Vec<RootSwitchKind> {
+    let nl = g.locals.rows.len()
+    let out = Vec.filled(nl, RootSwitchKind.Unseen)
+    for blk in g.blocks.rows {
+        let blood.cfg.Term.Switch { on, .. } = blk.term else { continue }
+        let def_op: Option<u64> = .None
+        for op in blk.ops {
+            let oi = blood.Ordinal.index(op)
+            if g.ops.rows[oi].defined_temp() is .Some(t) && t == on { def_op = .Some(oi) }
+        }
+        let .Some(oi) = def_op else { continue }
+        let oti = blood.Ordinal.index(g.temps.rows[blood.Ordinal.index(on)])
+        let is_view = oti < g.types.nodes.len() && g.types.nodes[oti] is blood.TyNode.View
+        let (site_opt, via_view): (Option<blood.cfg.UseId>, bool) = match g.ops.rows[oi] {
+            blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.Lend, args, .. }
+                if args.len() == 1 => match args[0] {
+                    blood.cfg.Arg.Site { site } => (.Some(site), is_view)
+                    blood.cfg.Arg.Temp => (.None, false)
+                }
+            blood.cfg.Op.Read { site, .. } => (.Some(site), false)
+            _ => (.None, false)
+        }
+        let .Some(site) = site_opt else { continue }
+        let p = g.place_view(g.use_site(site).place)
+        if p.steps.len() != 0 { continue }
+        let blood.cfg.Root.Local { local } = p.root else { continue }
+        let li = blood.Ordinal.index(local)
+        if li >= nl { continue }
+        if !via_view {
+            out[li] = .ByValue
+        } else if out[li] is .Unseen {
+            out[li] = .ViewOnly
+        }
+    }
+    out
+}
+
+/// Whether local `li` is an `Apart` pattern root whose nominal `linear` shell opens into its
+/// fields: every `linear struct`, every 1-variant plain-bits `linear enum`, and any cell-free
+/// `linear enum` switched solely through a lent `view` (`slot_bind`).
+priv fn linear_root_opens(
+    ctx: DomainCtx, mut m: TypeMemo, mut root_sw: Vec<RootSwitchKind>, li: u64,
+) -> bool {
+    if !root_taken_apart(ctx.g, li) { return false }
+    let ty = ctx.g.locals.rows[li].ty
+    let ti = blood.Ordinal.index(ty)
+    if ti >= ctx.type_own.len() { return false }
+    let tow = ctx.type_own[ti]
+    if !tow.is_linear_nominal { return false }
+    if tow.variant_count == 0 { return true }
+    if linear_bits_shell(ctx.grants, ctx.g.types, ctx.env, mut m, ty) { return true }
+    if ty_is_cell_enum(ctx.grants.def_hash, ctx.g.types, ctx.env, mut m, ty) { return false }
+    if root_sw.len() == 0 { root_sw = collect_root_switches(ctx.g) }
+    li < root_sw.len() && root_sw[li] is .ViewOnly
 }
