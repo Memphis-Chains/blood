@@ -21,12 +21,12 @@ pub fn SidecarMark.none() -> SidecarMark { SidecarMark {} }
 pub fn SidecarMark.is_active(m: SidecarMark) -> bool { m.state is .Active { .. } }
 
 /// Whether `s` can safely pair its lent image with a cursor-matched empty sidecar while workers
-/// read the lent image. Requires a published snapshot (`generation >= 1`, `durable_count > 1`,
+/// read the lent image. Requires a published snapshot (`log_gen >= 1`, `durable_count > 1`,
 /// non-empty `dir`), no uncommitted staged objects (`mark() == 0`), no mounted backing pack
 /// (`!mounted()`, covering both `std_prefix` and full `backing`), and an enabled `backing.idx`
 /// lookup path (preventing repeated full-pack scans and 2x RAM duplication).
 pub fn Session.can_sidecar(s: Session) -> bool {
-    s.anchor.fence.generation.value != 0
+    s.anchor.log_gen != 0
         && s.durable_count > 1
         && s.dir != ""
         && s.store.pages.mark() == 0
@@ -34,12 +34,17 @@ pub fn Session.can_sidecar(s: Session) -> bool {
         && !s.backing_index_disabled
 }
 
-priv fn empty_sentinel(a: blood_core.ContentDigest, b: blood_core.ContentDigest, c: blood_core.ContentDigest) -> Store {
-    for w in 0u64..4u64 {
+priv fn scope_in(avoid: [blood_core.ContentDigest], scope: blood_core.ContentDigest) -> bool {
+    for a in avoid { if a == scope { return true } }
+    false
+}
+
+priv fn empty_sentinel(avoid: [blood_core.ContentDigest]) -> Store {
+    for w in 0u64..avoid.len() + 1u64 {
         let s = Store.new(w, "")
-        if s.scope != a && s.scope != b && s.scope != c { return move s }
+        if !scope_in(avoid, s.scope) { return move s }
     }
-    Store.new(4u64, "")
+    Store.new(avoid.len() + 1u64, "")
 }
 
 /// Swap `s`'s `Store` out for lending to read-only workers, installing a cursor-matched
@@ -52,7 +57,7 @@ priv fn empty_sentinel(a: blood_core.ContentDigest, b: blood_core.ContentDigest,
 pub fn Session.lend_sidecar(mut s: Session) -> (Store, SidecarMark) {
     let fence = s.store.fence()
     if !s.can_sidecar() {
-        let sentinel = empty_sentinel(fence.scope, s.anchor.fence.scope, fence.scope)
+        let sentinel = empty_sentinel([fence.scope, s.anchor.fence.scope, s.owner().scope])
         let image = s.swap_view(move sentinel)
         return (move image, SidecarMark.none())
     }
@@ -115,10 +120,12 @@ pub fn Session.abort_sidecar(mut s: Session, mark: SidecarMark, lent_scope: bloo
     let _ = mark
     let cur_scope = s.store.fence().scope
     let anchor_scope = s.anchor.fence.scope
+    let owner_scope = s.owner().scope
     s.store = Store.new(0, "")
     s.release_heap()
-    if s.store.scope == cur_scope || s.store.scope == lent_scope || s.store.scope == anchor_scope {
-        s.store = empty_sentinel(cur_scope, lent_scope, anchor_scope)
+    let avoid = [cur_scope, lent_scope, anchor_scope, owner_scope]
+    if scope_in(avoid, s.store.scope) {
+        s.store = empty_sentinel(avoid)
         s.history_len = s.store.versions.len()
     }
 }
@@ -131,18 +138,19 @@ priv fn Session.satisfy(
 }
 
 @derive(Eq, Hash, Copy)
-priv struct TreeSlot { root: blood_core.ContentDigest, route: u64 }
+priv struct TreeSlot { priv root: blood_core.ContentDigest, priv route: u64 }
+
+/// Which facets of an existing tip definition `admit_def_tip` pre-admits alongside its entry.
+@derive(Copy)
+priv enum AdmitDef { Name, Body, NameAndBody }
 
 priv struct PrepareAdmit {
-    seen_slots: Set<TreeSlot>
-    seen_paths: Set<str>
-    seen_refs: Set<blood_core.DefId>
-    seen_buckets: Set<blood_core.ContentDigest>
-    dirs: Map<blood_core.ContentDigest, Vec<Link>>
-}
-
-priv fn prepare_admit_new() -> PrepareAdmit {
-    PrepareAdmit { seen_slots: [], seen_paths: [], seen_refs: [], seen_buckets: [], dirs: [] }
+    priv seen_slots: Set<TreeSlot> = []
+    priv seen_paths: Set<str> = []
+    priv seen_refs: Set<blood_core.DefId> = []
+    priv seen_buckets: Set<blood_core.ContentDigest> = []
+    priv dirs: Map<blood_core.ContentDigest, Vec<Link>> = []
+    priv has_local: bool = false
 }
 
 /// Load `h` if missing. `DiskFault.Corrupt` returns `false` so pre-admission stops
@@ -239,15 +247,21 @@ priv fn admit_def_entry(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut
     admit_tree_key(mut s, mut pa, fd, mut bfd, snap.image.bindings, key.view_of())?
 }
 
-priv fn admit_def_tip(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, tip: blood_core.Snapshot, ix: Indexes, id: blood_core.DefId, need_name: bool, need_body: bool) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn admit_def_tip(
+    mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    rebase_from: Option<blood_core.Snapshot>, tip: blood_core.Snapshot, ix: Indexes,
+    id: blood_core.DefId, part: AdmitDef,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if rebase_from is .Some(base) {
+        if !(admit_def_entry(mut s, mut pa, fd, mut bfd, base, id)?) { return false }
+    }
     if !(admit_def_entry(mut s, mut pa, fd, mut bfd, tip, id)?) { return false }
-    if !need_name && !need_body { return true }
     let found = s.store.pages.definition(tip, id) ?? return false
     let .Some(row) = found else { return true }
-    if need_name {
+    if part is .Name | .NameAndBody {
         if !(admit_name(mut s, mut pa, fd, mut bfd, ix, row.name)?) { return false }
     }
-    if need_body {
+    if part is .Body | .NameAndBody {
         if !(admit_page_soft(mut s, fd, mut bfd, row.content.blob)?) { return false }
         let body = s.store.pages.body(row) ?? return false
         if !(admit_buckets(mut s, mut pa, fd, mut bfd, ix.candidates, body.form.view_of())?) { return false }
@@ -258,18 +272,22 @@ priv fn admit_def_tip(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut b
     true
 }
 
-priv fn admit_draft_refs(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, base: blood_core.Snapshot, tip: blood_core.Snapshot, ix: Indexes, rebasing: bool, body: blood_core.DefDraft, mut has_local: bool) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn admit_draft_refs(
+    mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    rebase_from: Option<blood_core.Snapshot>, tip: blood_core.Snapshot, ix: Indexes,
+    body: blood_core.DefDraft,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if !(admit_buckets(mut s, mut pa, fd, mut bfd, ix.candidates, body.form.view_of())?) { return false }
     for slot in body.slots {
         match slot {
             .Bound(target) => {
                 if !(admit_ref(mut s, mut pa, fd, mut bfd, tip, ix, target)?) { return false }
-                if rebasing {
+                if rebase_from is .Some(base) {
                     let tk = blood_core.packed(target)
                     if !(admit_tree_key(mut s, mut pa, fd, mut bfd, base.image.definitions, tk.view_of())?) { return false }
                 }
             }
-            .Local(_) => has_local = true
+            .Local(_) => pa.has_local = true
         }
     }
     true
@@ -295,52 +313,55 @@ priv fn prepare_admit_at(
     mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
     base: blood_core.Snapshot, tip: blood_core.Snapshot, edits: [blood_core.EditOp],
 ) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let rebasing = base != tip
+    let rebase_from: Option<blood_core.Snapshot> = if base != tip { .Some(base) } else { .None }
     if !(admit_page_soft(mut s, fd, mut bfd, tip.indexes)?) { return }
     let ix = s.store.pages.indexes(tip) ?? return
-    let pa = prepare_admit_new()
+    let pa = PrepareAdmit {}
     let fresh_count = 0u64
-    let has_local = false
     for e in edits {
         match e {
             .CreateDef { birth, name, body } => {
                 if birth is .Fresh(_) { fresh_count += 1 }
                 else { return }
                 if !(admit_name(mut s, mut pa, fd, mut bfd, ix, name)?) { return }
-                if !(admit_draft_refs(mut s, mut pa, fd, mut bfd, base, tip, ix, rebasing, body, mut has_local)?) { return }
+                if !(admit_draft_refs(
+                    mut s, mut pa, fd, mut bfd, rebase_from, tip, ix, body,
+                )?) { return }
             }
             .UpdateDef { id, body } => {
-                if rebasing {
-                    if !(admit_def_entry(mut s, mut pa, fd, mut bfd, base, id)?) { return }
-                }
-                if !(admit_def_tip(mut s, mut pa, fd, mut bfd, tip, ix, id, false, true)?) { return }
-                if !(admit_draft_refs(mut s, mut pa, fd, mut bfd, base, tip, ix, rebasing, body, mut has_local)?) { return }
+                if !(admit_def_tip(
+                    mut s, mut pa, fd, mut bfd, rebase_from, tip, ix, id, .Body,
+                )?) { return }
+                if !(admit_draft_refs(
+                    mut s, mut pa, fd, mut bfd, rebase_from, tip, ix, body,
+                )?) { return }
             }
             .RenameDef { id, name } => {
-                if rebasing {
-                    if !(admit_def_entry(mut s, mut pa, fd, mut bfd, base, id)?) { return }
-                }
-                if !(admit_def_tip(mut s, mut pa, fd, mut bfd, tip, ix, id, true, false)?) { return }
+                if !(admit_def_tip(
+                    mut s, mut pa, fd, mut bfd, rebase_from, tip, ix, id, .Name,
+                )?) { return }
                 if !(admit_name(mut s, mut pa, fd, mut bfd, ix, name)?) { return }
             }
             .DeleteDef(id) => {
-                if rebasing {
-                    if !(admit_def_entry(mut s, mut pa, fd, mut bfd, base, id)?) { return }
-                }
-                if !(admit_def_tip(mut s, mut pa, fd, mut bfd, tip, ix, id, true, true)?) { return }
+                if !(admit_def_tip(
+                    mut s, mut pa, fd, mut bfd, rebase_from, tip, ix, id, .NameAndBody,
+                )?) { return }
                 let key = blood_core.packed(id)
                 if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.references, key.view_of())?) { return }
                 if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.retired, key.view_of())?) { return }
             }
             .PutAsset { spec, .. } => {
                 let pk = blood_core.packed(blood_core.path_id(spec.path))
-                if rebasing {
-                    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, base.image.assets, pk.view_of())?) { return }
+                if rebase_from is .Some(rb) {
+                    let assets = rb.image.assets
+                    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, assets, pk.view_of())?) {
+                        return
+                    }
                 }
                 if !(admit_tree_key(mut s, mut pa, fd, mut bfd, tip.image.assets, pk.view_of())?) { return }
                 let old = s.store.pages.asset(tip, spec.path) ?? return
                 if old is .Some(row) {
-                    if rebasing && (spec.kind is .Text || row.spec.kind is .Text) {
+                    if rebase_from is .Some(_) && (spec.kind is .Text || row.spec.kind is .Text) {
                         if !(admit_page_soft(mut s, fd, mut bfd, row.blob)?) { return }
                     }
                 } else {
@@ -350,8 +371,11 @@ priv fn prepare_admit_at(
             }
             .DeleteAsset(path) => {
                 let pk = blood_core.packed(blood_core.path_id(path))
-                if rebasing {
-                    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, base.image.assets, pk.view_of())?) { return }
+                if rebase_from is .Some(rb) {
+                    let assets = rb.image.assets
+                    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, assets, pk.view_of())?) {
+                        return
+                    }
                 }
                 if !(admit_tree_key(mut s, mut pa, fd, mut bfd, tip.image.assets, pk.view_of())?) { return }
                 if !(admit_path_claims(mut s, mut pa, fd, mut bfd, ix.asset_paths, path)?) { return }
@@ -364,13 +388,13 @@ priv fn prepare_admit_at(
     let writer = s.store.writer
     for i in 0..fresh_count {
         let id = blood_core.DefId { hi: writer, lo: issued + 1 + i }
-        if rebasing {
-            if !(admit_def_entry(mut s, mut pa, fd, mut bfd, base, id)?) { return }
+        if rebase_from is .Some(rb) {
+            if !(admit_def_entry(mut s, mut pa, fd, mut bfd, rb, id)?) { return }
         }
         if !(admit_def_entry(mut s, mut pa, fd, mut bfd, tip, id)?) { return }
         let key = blood_core.packed(id)
         if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.retired, key.view_of())?) { return }
-        if has_local {
+        if pa.has_local {
             if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.references, key.view_of())?) { return }
         }
     }
@@ -381,10 +405,12 @@ priv fn prepare_counted(mut s: Session, base: blood_core.Snapshot, move edits: V
         s.store.retry.clear()
         s.store.demand = .None
     }
+    if s.anchor.log_gen == std.u64.MAX { return (.Err(.InvalidBatch), 0) }
     let fd = read_part(s.dir, s.anchor.format, "objects")?
     defer std.sys.close_quiet(move fd)
     let bfd: Option<std.os.Fd> = .None
     defer close_backing_fd(move bfd)
+    ensure_heads_verified_with(mut s, fd)?
     if s.sparse && (!s.latest || s.current() != base) { admit_history_with(mut s, fd)? }
     prepare_admit(mut s, fd, mut bfd, base, edits.view_of())?
     let attempts = 0u64
@@ -397,7 +423,10 @@ priv fn prepare_counted(mut s: Session, base: blood_core.Snapshot, move edits: V
         }
         break outcome
     }
-    if result is .Ok(_) { s.clear_backing_genesis_table() }
+    if result is .Ok(_) {
+        if s.store.serial <= s.anchor.log_gen { s.store.serial = s.anchor.log_gen + 1 }
+        s.clear_backing_genesis_table()
+    }
     (result, attempts)
 }
 
@@ -412,9 +441,12 @@ pub fn Session.prepare(mut s: Session, base: blood_core.Snapshot, move edits: Ve
 /// A staged library prefix and its seal belong to the cursor that staged them:
 /// a moved cursor must never pin pages for a tree it no longer heads.
 pub fn Session.checkout(mut s: Session, at: blood_core.Snapshot) needs { std.sys.Fs } fails { blood_core.SourceFault, DiskFault, std.sys.IoError } {
+    if s.anchor.log_gen == std.u64.MAX { fail blood_core.SourceFault.Exhausted }
     s.read_epoch += 1
     s.admit_history()?
+    ensure_heads_verified(mut s)?
     s.store.select(at)?
+    if s.store.serial <= s.anchor.log_gen { s.store.serial = s.anchor.log_gen + 1 }
     s.prefix = 0
     s.seal = .None
     s.clear_backing_genesis_table()
@@ -545,7 +577,7 @@ priv fn read_scope_matches(scope: Session.ReadScope, s: Session) -> bool {
     if scope.anchor != .Some(s.anchor) || scope.dir != s.dir { return false }
     if scope.std_backing_dir != s.std_backing_dir { return false }
     if scope.back is .None { return true }
-    if s.anchor.fence.generation.value == 0u64 {
+    if s.anchor.log_gen == 0u64 {
         if !has_lazy_std_prefix(s.store.pages) { return false }
         let .Some(g) = s.store.pages.std_prefix else { return false }
         return read_scope_std_matches(scope, .LazyPrefix, g)
@@ -591,7 +623,7 @@ priv fn store_read_fds(
     }
     if bfd is .None {
         scope.back_kind = .Absent; scope.back_path = ""; scope.back_stamp = .None
-    } else if s.anchor.fence.generation.value == 0u64 {
+    } else if s.anchor.log_gen == 0u64 {
         if has_lazy_std_prefix(s.store.pages) && s.store.pages.std_prefix is .Some(g) {
             stamp_read_scope_std(mut scope, .LazyPrefix, g)
         } else {
@@ -1110,11 +1142,11 @@ priv enum AdmitResult {
 }
 
 priv struct AdmitBatchState {
-    jobs: Vec<AdmitJob> = []
-    bytes: u64 = 0u64
-    done: Vec<bool> = []
-    rem: u64 = 0u64
-    width: u64 = 1u64
+    priv jobs: Vec<AdmitJob> = []
+    priv bytes: u64 = 0u64
+    priv done: Vec<bool> = []
+    priv rem: u64 = 0u64
+    priv width: u64 = 1u64
 }
 
 /// Intersect `rows` (sorted ascending by `address`) with `wants` (sorted ascending by digest),
@@ -1488,14 +1520,25 @@ pub fn Session.admit_image(mut s: Session) -> bool needs { std.sys.Fs } {
         let loaded: Option<()> = try admit_std_prefix_full(mut s.store.pages)
         if loaded is .None { return false }
     }
-    if s.durable_count <= 1 || s.anchor.fence.generation.value == 0 || s.dir == "" { return true }
+    if s.durable_count <= 1 || s.anchor.log_gen == 0 || s.dir == "" { return true }
     let ok: Option<()> = try admit_image_inner(mut s)
     ok is .Some(_)
 }
 
 /// A consumer holding answers must revalidate the same owner, including ABA.
-pub fn Session.current_on_disk(s: Session) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    disk_anchor(s.dir)?.fence == s.owner()
+/// For `HeadId.Default`, reads only `HEAD` (never `HeadTable`).
+pub fn Session.current_on_disk(
+    s: Session,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let want = s.owner()
+    let a = disk_anchor(s.dir)?
+    if s.head is .Default { return a.fence == want }
+    let .Some((live, entries)) = load_disk_heads_retrying(s.dir, a, .Some(s.anchor))?
+        else { return true }
+    match find_head_entry(entries.view_of(), s.head) {
+        .Some(e) => e.fence == want
+        .None => absent_head_matches(live.fence.scope, live.std_genesis, s.head, want)
+    }
 }
 
 /// Owned across the next admission. None means the pinned source actually
@@ -1580,7 +1623,7 @@ pub fn Session.incoming_counts(
     if !(admit_page_soft(mut s, fd, mut bfd, tip.indexes)?) { return .None }
     let .Ok(ix) = (try s.store.pages.indexes(tip)) else { return .None }
     if ix.references.is_zero() { return .Some(Vec.filled(ids.len(), 0i64)) }
-    let pa = prepare_admit_new()
+    let pa = PrepareAdmit {}
     for id in ids {
         let key = blood_core.packed(id)
         if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.references, key.view_of())?) {
