@@ -294,39 +294,6 @@ pub fn Routing.freeze_pointer(mut r: Routing, src: ui.authority.RouteTable) {
     r.pointer_frozen = true
 }
 
-/// Decorative clickable targets route pointer hits but never enter keyboard Tab order.
-@derive(Copy)
-priv struct DecorativeCursor {
-    priv mark: u64 = 0u64
-    priv until: u64 = 0u64
-    priv prev: u64 = 0u64
-}
-
-/// Decorative hit span under one monotonic cursor shared across a frame's hits. Resets only
-/// when a caller moves backwards so unsorted hits stay correct; nested marks extend `until`
-/// instead of shortening an enclosing span.
-@budget(max_heap_allocs: 0)
-priv fn in_decorative_subtree(d: Decl, node: u64, mut cur: DecorativeCursor) -> bool {
-    if node < cur.prev {
-        cur.mark = 0u64
-        cur.until = 0u64
-    }
-    cur.prev = node
-    let n = d.marks.len()
-    let mark = cur.mark
-    if mark > n { mark = n }
-    while mark < n && d.marks[mark].node.to_u64() <= node {
-        let start = d.marks[mark].node.to_u64()
-        if d.marks[mark].decorative && start < d.end.len() {
-            let end = d.end[start].to_u64()
-            if end > cur.until { cur.until = end }
-        }
-        mark += 1u64
-    }
-    cur.mark = mark
-    node < cur.until
-}
-
 fn push_field(mut r: Routing, target: ui.authority.Target, decl: Decl, laid: Laid, shown: Shown,
     fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64) {
     for f in fields {
@@ -393,8 +360,7 @@ fn add_region(mut r: Routing, overlay: bool, area: ui.authority.Region) {
 }
 
 fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, shown: Shown,
-    fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64,
-    mut deco: DecorativeCursor) {
+    fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64) {
     let rect = h.at
     let area = if ui.has_clip_radii(h.clip_radii.to_array()) {
         ui.authority.Region {
@@ -433,9 +399,11 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
     if target.window != r.window { return }
     let lane: ui.authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
     add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
-    if h.kind is .Button && target.action != Action.Secondary.to_u32()
-        && !in_decorative_subtree(decl, node_ix, mut deco) {
-        r.staged.tabs.push(target)
+    if h.kind is .Button && target.action != Action.Secondary.to_u32() {
+        let slot = m.live_at[node_ix]
+        let decorative = slot != NO_SLOT && slot.to_u64() < m.live.len()
+            && m.live[slot.to_u64()].decorative
+        if !decorative { r.staged.tabs.push(target) }
     }
     if h.kind is .Scroll {
         r.staged.scrolls.push(laid_scroll_range(decl, laid, h.node.to_u64(), h.id))
@@ -585,10 +553,9 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
     let check_scroll_modal = r.backdrops.len() > 0 || (!aligned && d.has_overlay)
     let scroll_modal: Option<ModalRange> = .None
     let slide: u64 = 0u64
-    let deco = DecorativeCursor {}
     for h in hits {
         let prev_scrolls = r.staged.scrolls.len()
-        push_region(mut r, h, m, d, laid, shown, fields, stops, mut slide, mut deco)
+        push_region(mut r, h, m, d, laid, shown, fields, stops, mut slide)
         if check_scroll_modal && r.staged.scrolls.len() > prev_scrolls {
             let modal = match scroll_modal {
                 .Some(mr) => mr
@@ -738,6 +705,12 @@ pub fn Routing.confirm(mut r: Routing, mut latch: ui.authority.DisplayedLatch,
 fn Routing.clear_provisional_focus(mut r: Routing) {
     r.staged.focus = .None
     r.submitted.focus = .None
+}
+
+@budget(max_heap_allocs: 0)
+fn Routing.staged_has_tab(r: Routing, target: ui.authority.Target) -> bool {
+    for t in r.staged.tabs { if t == target { return true } }
+    false
 }
 
 /// Auto mode publishes on return from Shell.present (encoding for Window).
