@@ -1288,7 +1288,12 @@ priv fn k2_test_checkout_once(
     // to drop this bit. A VM-only test is still resolved per case and keeps the VM.
     let direct = k2_direct_enabled(req)
     if validate_test_verdict_io(req) is .Some((_, want)) { fail HostRefusal { text: want } }
-    if req.verdict_io.output is .Some(out_path) { portable_verdicts_check_output(out_path, inv.db, req.verdict_io.input)? }
+    if req.verdict_io.output is .Some(out_path) {
+        if blood.drive_core.env_lockdep_active() {
+            fail HostRefusal { text: "--verdicts-out cannot run while BLOOD_RT_LOCKDEP is active (1 or strict)" }
+        }
+        portable_verdicts_check_output(out_path, inv.db, req.verdict_io.input)?
+    }
     let read_portable_in = req.verdict_io.input is .Some(_) && portable_verdict_read_allowed()
     if req.verdict_io.input is .Some(_) && !read_portable_in && !(req.verdict_io.check is .Trust) {
         fail HostRefusal { text: "--verdict-shadow and --verdict-spot-check cannot run while verdict cache reads are disabled by the environment" }

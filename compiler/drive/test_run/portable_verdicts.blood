@@ -146,6 +146,7 @@ priv fn portable_engine_of(code: u8) -> Option<blood.runner.TestEngine> {
 /// Whether `--verdicts-in` may be opened and consulted under the current process environment.
 priv fn portable_verdict_read_allowed() -> bool needs { std.os.Libc } {
     k2_cache_env_ok()
+        && !blood.drive_core.env_lockdep_active()
         && !budget_audit_active()
         && !blood.emit.emit_receipt_verify_enabled()
 }

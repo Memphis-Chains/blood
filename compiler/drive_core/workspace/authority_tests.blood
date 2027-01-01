@@ -317,7 +317,10 @@ test "pkg_allow_ffi_test_deps walks transitive allow_ffi deps of test_deps-only 
         PkgFound { dir: "pkg/back", manifest: pkg_decode("Package { name: \"back\", deps: [Dep { name: \"self_ffi\", allow_ffi: true }] }\n")? },
         PkgFound { dir: "pkg/both", manifest: pkg_decode("Package { name: \"both\", deps: [Dep { name: \"self_ffi\", allow_ffi: true }, Dep { name: \"other\", allow_ffi: true }] }\n")? },
         PkgFound { dir: "pkg/other", manifest: pkg_decode("Package { name: \"other\", ffi: Ffi { symbols: [\"o_*\"] } }\n")? },
+        // Non-FFI ordinary consumer keeps back/both out of program roots (and thus ord_seen).
+        PkgFound { dir: "pkg/holder", manifest: pkg_decode("Package { name: \"holder\", deps: [Dep { name: \"back\" }, Dep { name: \"both\" }] }\n")? },
     ]
     let cyc_tbl = pkg_table(cyc_found, true, .Some(self_m), [], .Exact(.Test), PackageLock {})?
+    assert cyc_tbl[1].allow_ffi_deps.is_empty() && cyc_tbl[2].allow_ffi_deps.is_empty()
     assert pkg_allow_ffi_test_deps(cyc_found, cyc_tbl) == [(cyc_tbl[0].id, cyc_tbl[2].id)]
 }

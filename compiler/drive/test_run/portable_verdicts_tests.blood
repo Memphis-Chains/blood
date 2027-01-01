@@ -308,11 +308,10 @@ test "portable verdict kill switches and k2_run_request bypass" {
         defer { bp_restore_env(saved_inc) }
         let saved_extra = isolate_linker_extra_env([])
         defer { bp_restore_env(saved_extra) }
-        let prev_rt = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_RT_NOCACHE") }
-        defer {
-            match prev_rt { .Some(v) => blood.drive_core.host_setenv("BLOOD_RT_NOCACHE", v), .None => bp_unsetenv("BLOOD_RT_NOCACHE") }
-        }
+        let saved_rt = bp_save_env(["BLOOD_RT_NOCACHE", "BLOOD_RT_LOCKDEP"])
+        defer { bp_restore_env(saved_rt) }
         bp_unsetenv("BLOOD_RT_NOCACHE")
+        bp_unsetenv("BLOOD_RT_LOCKDEP")
         bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
         bp_unsetenv("BLOOD_QUERY_V2_COLD")
         bp_unsetenv("BLOOD_BUDGET_AUDIT")
@@ -323,6 +322,11 @@ test "portable verdict kill switches and k2_run_request bypass" {
             assert !portable_verdict_read_allowed()
             bp_unsetenv(key)
         }
+        for val in ["1", "strict"] {
+            blood.drive_core.host_set_knob("RT_LOCKDEP", val)
+            assert !portable_verdict_read_allowed()
+        }
+        bp_unsetenv("BLOOD_RT_LOCKDEP")
         blood.drive_core.host_setenv("BLOOD_BUDGET_AUDIT", "$dir/audit.tsv")
         assert !portable_verdict_read_allowed()
         bp_unsetenv("BLOOD_BUDGET_AUDIT")
@@ -393,9 +397,9 @@ test "portable verdict I/O end-to-end export, restore, shadow, revocation, and -
         defer { bp_restore_env(saved_inc) }
         let saved_extra = isolate_linker_extra_env([])
         defer { bp_restore_env(saved_extra) }
-        let saved_rt = bp_save_env(["BLOOD_RT_SCRUB", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW", "BLOOD_TEST_COHORT", "BLOOD_JOBS"])
+        let saved_rt = bp_save_env(["BLOOD_RT_SCRUB", "BLOOD_RT_LOCKDEP", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW", "BLOOD_TEST_COHORT", "BLOOD_JOBS"])
         defer { bp_restore_env(saved_rt) }
-        for k in ["BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW", "BLOOD_NO_VERDICT_CACHE", "BLOOD_QUERY_V2_COLD", "BLOOD_BUDGET_AUDIT", blood.emit.VERIFY_INCREMENTAL_ENV] {
+        for k in ["BLOOD_RT_SCRUB", "BLOOD_RT_LOCKDEP", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW", "BLOOD_NO_VERDICT_CACHE", "BLOOD_QUERY_V2_COLD", "BLOOD_BUDGET_AUDIT", blood.emit.VERIFY_INCREMENTAL_ENV] {
             bp_unsetenv(k)
         }
         blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "llvm")
@@ -454,6 +458,15 @@ test "portable verdict I/O end-to-end export, restore, shadow, revocation, and -
         assert r_nc.ok && r_nc.executed == 1u64 && r_nc.cached == 0u64
         assert portable_verdicts_load(nc_bin)?.len() == 1u64
         bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
+        blood.drive_core.host_set_knob("RT_LOCKDEP", "strict")
+        let ld_refused = try {
+            let _ = pv_run_checkout(mut disk, dir, root, db2, id, TestRequest {
+                filter: ["ok"], verdict_io: VerdictIo { output: .Some("$dir/ld.bin") },
+            })?
+            false
+        } catch { HostRefusal => true, _ => ? }
+        assert ld_refused
+        bp_unsetenv("BLOOD_RT_LOCKDEP")
 
         // 5. Ordinary-pass -> Auto shadow-failure -> ordinary-rerun evicts the ordinary local pass
         //    across the portable_stamp boundary while leaving unrelated app.ok cached.

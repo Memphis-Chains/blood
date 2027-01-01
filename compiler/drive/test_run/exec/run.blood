@@ -2918,6 +2918,7 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
             }
         }
         if h.portable_verdicts.output is .Some(out_path)
+            && !h.policy.lockdep
             && r.verdict_contradictions.is_empty()
             && r.refusals.is_empty()
             && (!r.choices.is_empty() || !r.exclusions.is_empty())
