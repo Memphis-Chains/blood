@@ -586,7 +586,8 @@ priv fn sn_test_ty_shape(
             if sig.generics.len() != args.len() { return .Unknown }
             match sig.node {
                 blood.SigNode.Refined { base, .. } if args.len() == 0 => {
-                    if range_check is .Outer && refined_complete_span(deps, nr.to_u64()) is .Some(_)
+                    if range_check is .Outer
+                        && !(refined_unsigned_domain(deps, nr.to_u64()) is .Open)
                     {
                         .RangedInt
                     } else {

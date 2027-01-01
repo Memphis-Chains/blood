@@ -12,7 +12,7 @@ priv struct ForeignMemo { depth: u32, flat: FlatClass, ranged: Option<bool> }
 @derive(Copy)
 priv enum ForeignActiveState { None, ByValueCycle, CoveredByPtr }
 
-/// Whether `ForeignWalk` records by-value complete unsigned scalar refinements (at `ptr_gen == 0`),
+/// Whether `ForeignWalk` records by-value narrowed unsigned scalar refinements (`ptr_gen == 0`),
 /// and whether the current step is already inside a `SigNode.Refined` alias chain.
 @derive(Copy)
 priv enum ForeignRangeTrack { Off, Outer, InRefined }
@@ -386,12 +386,13 @@ priv fn flat_row_seen(env: blood.Sigs, row: u32, depth: u32, flow: ForeignFlow, 
         blood.SigNode.Refined { base } => match flow {
             ForeignFlow.FromC => FlatClass.BloodOnly
             ForeignFlow.ToC => {
-                // Check only the outermost refinement in each chain because refined_complete_span
-                // folds the full chain (an empty outer law returns `.None`); containers reset to
-                // `.Outer` so refinements over records, enums, or arrays still inspect elements.
+                // Check only the outermost refinement in each chain because
+                // refined_unsigned_domain folds the full chain. Empty domains stay permitted here
+                // (they get no niche and a union remains constructible via its other members);
+                // containers reset to `.Outer` so refinements over aggregates inspect elements.
                 let prev_track = seen.range_track
                 if seen.ptr_gen == 0 && prev_track is .Outer {
-                    if refined_complete_span(env, row.to_u64()) is .Some(_) {
+                    if refined_unsigned_domain(env, row.to_u64()) is .Span { .. } {
                         seen.ranged = true
                     }
                     seen.range_track = .InRefined
@@ -480,7 +481,7 @@ pub fn union_field_exact(env: blood.Sigs, row: u32, types: blood.Types, ty: bloo
 priv enum UnionFieldKind { Plain, RangedScalar, NotPlain }
 
 /// Classify whether field type `ty` may share a `@repr(C, union)`'s bytes, distinguishing
-/// non-plain C types from plain types that carry a complete unsigned scalar refinement by value.
+/// non-plain C types from plain types carrying a narrowed unsigned scalar refinement by value.
 priv fn union_field_kind(
     env: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId,
 ) -> UnionFieldKind {

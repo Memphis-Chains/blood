@@ -92,9 +92,16 @@ test "sn_test_params rejects range-refined unsigned integer parameters" {
     tp_expect_bad("${pos_seed}test \"s\" (seed: PosSeed) { () }\n", "range-refined")?
     let chained = "${month}type EvenMonth = Month where self % 2 == 0;\n"
     tp_expect_bad("${chained}test \"em\" (seed: u64, m: EvenMonth) { () }\n", "range-refined")?
-    // Empty and unread-only refinements have no complete non-empty span and stay accepted.
+    let mixed_law = "${hdr}type EvenBand = u8 where self <= 10 && self % 2 == 0;\n"
+    tp_expect_bad("${mixed_law}test \"eb\" (seed: u64, x: EvenBand) { () }\n", "range-refined")?
+    let nz_even = "${hdr}type NzEven = u8 where self != 0 && self % 2 == 0;\n"
+    tp_expect_bad("${nz_even}test \"nz\" (seed: u64, x: NzEven) { () }\n", "range-refined")?
+    // Empty unsigned domains cannot be constructed by the test harness and are rejected.
     let empty = "${hdr}type Lo = u8 where self <= 100;\ntype Empty = Lo where self >= 200;\n"
-    assert tp_sig_ok("${empty}test \"e\" (seed: u64, x: Empty) { () }\n")?
+    tp_expect_bad("${empty}test \"e\" (seed: u64, x: Empty) { () }\n", "range-refined")?
+    // Full-width and unread-only refinements do not narrow the unsigned span and stay accepted.
+    let full = "${hdr}type Any = u8 where self >= 0;\n"
+    assert tp_sig_ok("${full}test \"any\" (seed: u64, x: Any) { () }\n")?
     let unread = "${hdr}type Even = u8 where self % 2 == 0;\n"
     assert tp_sig_ok("${unread}test \"ev\" (seed: u64, x: Even) { () }\n")?
 }
